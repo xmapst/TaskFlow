@@ -4,15 +4,10 @@ import "uuid"
 
 type SStepLog struct {
 	SBase
-	StepID    uuid.UUID `json:"step_id" gorm:"not null;uniqueIndex:idx_step_log_line"`
-	Step      *SStep    `json:"-" gorm:"foreignKey:StepID;references:ID;constraint:OnDelete:CASCADE"`
-	Timestamp int64     `json:"timestamp,omitempty" gorm:"not null;comment:时间戳"`
-	Line      *int64    `json:"line,omitempty" gorm:"not null;uniqueIndex:idx_step_log_line;comment:行号"`
-	Content   string    `json:"content,omitempty" gorm:"comment:内容"`
-}
-
-func (l *SStepLog) TableName() string {
-	return "t_step_log"
+	StepID    uuid.UUID `json:"step_id"`
+	Timestamp int64     `json:"timestamp,omitempty"`
+	Line      *int64    `json:"line,omitempty"`
+	Content   string    `json:"content,omitempty"`
 }
 
 type SStepLogs []*SStepLog

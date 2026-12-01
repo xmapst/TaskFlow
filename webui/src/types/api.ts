@@ -12,19 +12,19 @@
 // ============================================================
 
 /**
- * 后端响应包络见 api/response.go。业务状态在 code 中，msg 为字符串，
+ * 后端响应包络见 api/response.go。业务状态在 code 中，message 为字符串，
  * 多条消息以 "; " 连接。
  */
 export interface ApiResponse<T> {
   code: ResponseCode
-  msg: string
+  message: string
   /** UnixNano 时间戳 */
   timestamp: number
   data: T
 }
 
-/** 后端 response.Code 的全部取值 */
-export type ResponseCode = 0 | 1001 | 1002 | 1003 | 1004 | 1005 | 1006
+/** 后端 api.Code 的全部取值 */
+export type ResponseCode = 1000 | 1001 | 1002 | 1003 | 1004 | 1005 | 1006
 
 // ============================================================
 // 基础类型

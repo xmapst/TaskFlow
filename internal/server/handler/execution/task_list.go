@@ -14,7 +14,7 @@ import (
 
 // ListTasks 分页列出任务。
 // @Summary		列表
-// @Description	获取任务列表；实时列表订阅走 /api/v1/ws 的 tasks 主题
+// @Description	获取任务列表；服务端不主动推送，需要实时状态时由客户端轮询
 // @Tags		任务
 // @Produce		application/json,application/yaml
 // @Param		page query int false "页码，-1 为不分页" default(1)

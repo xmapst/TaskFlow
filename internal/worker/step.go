@@ -13,15 +13,19 @@ import (
 
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/iproto"
+	"github.com/xmapst/taskflow/internal/event"
 	"github.com/xmapst/taskflow/internal/runner"
 	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/internal/storage/models"
-	"github.com/xmapst/taskflow/internal/worker/event"
 )
 
 type sStep struct {
-	owner       *sTask
-	lastResult  *models.SStepUpdate
+	owner      *sTask
+	lastResult *models.SStepUpdate
+	// terminal records that the step's final state was already announced by
+	// Execute; guarded by owner.mu.
+	terminal bool
+
 	retryPolicy *iproto.SRetryPolicy
 	routing     *iproto.SStepRouting
 	inbox       atomic.Pointer[runner.Inbox]
@@ -62,7 +66,8 @@ func (s *sStep) RetryPolicy() xdag.RetryPolicy {
 	}
 }
 
-// Match xdag's retry decision when presenting the step's intermediate state.
+// willRetry reports whether xdag will retry the step after err, so the step's
+// intermediate state can be presented the same way.
 func (s *sStep) willRetry(ctx context.Context, attempt int64, err error) bool {
 	if s.retryPolicy == nil ||
 		(s.retryPolicy.MaxAttempts >= 0 && attempt >= s.retryPolicy.MaxAttempts) ||
@@ -82,7 +87,7 @@ func (s *sStep) PreExecution(ctx context.Context, attempt int64, input xdag.Inpu
 		slog.String("workspace", s.workspace),
 		slog.String("phase", "PreExecution"),
 	)
-	event.Sendf("%s %s PreExecution", s.taskName, s.stepName)
+	event.Send(iproto.EventPreExecution, s.taskName, s.stepName, "")
 }
 
 func (s *sStep) Execute(ctx context.Context, attempt int64, _ xdag.Input) (output xdag.Output, err error) {
@@ -96,7 +101,7 @@ func (s *sStep) Execute(ctx context.Context, attempt int64, _ xdag.Input) (outpu
 		slog.String("workspace", s.workspace),
 		slog.String("phase", "Execute"),
 	)
-	event.Sendf("%s %s Execute", s.taskName, s.stepName)
+	event.Send(iproto.EventExecute, s.taskName, s.stepName, "")
 	if err = s.stg.Update(&models.SStepUpdate{
 		State:    new(models.StateRunning),
 		OldState: new(models.StatePending),
@@ -109,7 +114,7 @@ func (s *sStep) Execute(ctx context.Context, attempt int64, _ xdag.Input) (outpu
 			slog.String("step", s.stepName),
 			slog.Any("error", err),
 		)
-		event.Sendf("%s %s error %v", s.taskName, s.stepName, err)
+		event.Send(iproto.EventError, s.taskName, s.stepName, err.Error())
 		return xdag.Output{}, err
 	}
 
@@ -156,13 +161,16 @@ func (s *sStep) Execute(ctx context.Context, attempt int64, _ xdag.Input) (outpu
 				update.OldState = new(models.StatePending)
 			}
 		}
+		// 只有终态事件才算已经对外宣布；等待重试的那次不算，
+		// 之后被取消时仍需由 finalizeSteps 补发终态事件。
+		s.terminal = update == res
 		if _err := s.stg.Update(update); _err != nil {
 			slog.Error(
 				"operation failed",
 				slog.Any("error", _err),
 			)
 		}
-		event.Sendf("%s %s %v", s.taskName, s.stepName, update.Message)
+		event.Send(completionKind(update), s.taskName, s.stepName, update.Message)
 	}()
 
 	s.stg.Log().Write(api.ExecConsoleStart)
@@ -234,7 +242,36 @@ func (s *sStep) PostExecution(ctx context.Context, attempt int64, output xdag.Ou
 		slog.String("workspace", s.workspace),
 		slog.String("phase", "PostExecution"),
 	)
-	event.Sendf("%s %s PostExecution", s.taskName, s.stepName)
+	event.Send(iproto.EventPostExecution, s.taskName, s.stepName, "")
+}
+
+// completionKind maps how an execution attempt ended to the kind of event
+// announcing it. Timeouts and kills are told apart from ordinary failures by
+// their exit code.
+func completionKind(update *models.SStepUpdate) iproto.EventKind {
+	state := update.State.OrUnknown()
+	if state == models.StateFailed && update.Code != nil {
+		switch *update.Code {
+		case api.ExecCodeTimeout:
+			return iproto.EventTimeout
+		case api.ExecCodeKilled:
+			return iproto.EventKilled
+		}
+	}
+	switch state {
+	case models.StateStopped:
+		return iproto.EventSucceeded
+	case models.StateFailed:
+		return iproto.EventFailed
+	case models.StatePending:
+		return iproto.EventRetry
+	case models.StatePaused:
+		return iproto.EventPaused
+	case models.StateSkipped:
+		return iproto.EventSkipped
+	default:
+		return iproto.EventError
+	}
 }
 
 func (s *sStep) Stop() {

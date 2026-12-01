@@ -1,12 +1,37 @@
 /**
  * 步骤接口
  *
- * 列表、详情与日志都是 /api/v1/ws 上的订阅（steps / step / step-log 主题），
- * 这里只剩管理动作，它是一次性调用。
+ * 列表、详情与日志都是 /api/v1/ws 上的一次性调用，后端不会主动推送，
+ * 由前端按间隔轮询（见 poll.ts）。日志用偏移量取增量。
  */
 
-import type { ManageAction } from '@/types/api'
+import type { ManageAction, StepLogRes, StepRes } from '@/types/api'
+import type { RpcValue } from './poll'
 import { stream } from './socket'
+
+/** 步骤列表；code 是所属任务的状态 */
+export function listSteps(taskName: string): Promise<RpcValue<StepRes[]>> {
+  return stream().call<RpcValue<StepRes[]>>('step.list', { task: taskName })
+}
+
+/** 步骤详情；code 是该步骤的状态 */
+export function getStep(taskName: string, stepName: string): Promise<RpcValue<StepRes>> {
+  return stream().call<RpcValue<StepRes>>('step.get', { task: taskName, step: stepName })
+}
+
+/**
+ * 读取步骤日志。
+ *
+ * @param offset 已读到的最后一行行号，-1 表示从头开始；只返回行号更大的增量。
+ *        code 是步骤状态：进入终态且没有新行，说明日志已完整。
+ */
+export function getStepLog(
+  taskName: string,
+  stepName: string,
+  offset: number,
+): Promise<RpcValue<StepLogRes[]>> {
+  return stream().call<RpcValue<StepLogRes[]>>('step.log', { task: taskName, step: stepName, offset })
+}
 
 /**
  * 管理步骤：终止 / 挂起 / 恢复。

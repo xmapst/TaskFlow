@@ -3,6 +3,7 @@
  */
 
 import type { ManageAction, TaskCreateRes, TaskListRes, TaskRes } from '@/types/api'
+import type { RpcValue } from './poll'
 import { stream } from './socket'
 
 /** 归一化后的任务列表，页码与数组均已补齐，免去各处判空 */
@@ -26,6 +27,16 @@ export function normalizeTaskList(
     // 任务列表为空时，响应可能不含 data。
     tasks: data?.tasks ?? [],
   }
+}
+
+/** 分页查询任务列表；page/size/prefix 与后端 SPageReq 一致 */
+export function listTasks(query: { page: number; size: number; prefix: string }): Promise<TaskListRes | null> {
+  return stream().call<TaskListRes | null>('task.list', query)
+}
+
+/** 任务详情；code 是任务的执行状态 */
+export function getTask(taskName: string): Promise<RpcValue<TaskRes>> {
+  return stream().call<RpcValue<TaskRes>>('task.get', { task: taskName })
 }
 
 /**

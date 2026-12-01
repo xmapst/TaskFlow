@@ -218,6 +218,11 @@
     font-weight: 600;
     cursor: default;
 
+    &--pending {
+      background: var(--c-state-unknown-soft);
+      color: var(--c-state-unknown);
+    }
+
     &--down {
       background: var(--c-state-failed-soft);
       color: var(--c-state-failed);

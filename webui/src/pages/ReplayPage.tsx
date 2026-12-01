@@ -4,7 +4,7 @@ import { IconFullscreen, IconFullscreenExit, IconPause, IconPlayArrow, IconRefre
 import { Terminal } from '@xterm/xterm'
 import { EmptyHint, LoadingBlock, MetaItem, MetaList, Page } from '@/components/common/Layout'
 import { ListCard, ListGrid, ListTable, ListToolbar, ListViewSwitch, useListView } from '@/components/common/ListView'
-import { stream } from '@/api/socket'
+import { fetchReplay, listReplays, TerminalHttpError, type Recording } from '@/api/terminal'
 import { fitTerminalViewport } from '@/utils/terminalViewport'
 import '@xterm/xterm/css/xterm.css'
 import '../components/common/TermModal.scss'
@@ -12,7 +12,6 @@ import './ReplayPage.scss'
 const pageSize = 50
 const maxBytes = 64 << 20
 
-type Recording = { date: string; id: string; size: number }
 type ReplayPage = { items: Recording[]; total: number }
 type Frame = [time: number, kind: 'o' | 'r', value: string]
 type Cast = { cols: number; rows: number; frames: Frame[] }
@@ -167,31 +166,22 @@ export function ReplayPage(): JSX.Element {
   const [expanded, setExpanded] = useState(false)
 
   useEffect(() => {
-    let cancelled = false
-    stream().call<ReplayPage>('replay.list', { limit: pageSize, offset })
+    const controller = new AbortController()
+    listReplays(pageSize, offset, controller.signal)
       .then((data) => {
         if (!data || !Array.isArray(data.items) || !Number.isSafeInteger(data.total) || data.total < 0) throw new Error('录像列表格式无效。')
-        if (cancelled) return
         if (offset > 0 && offset >= data.total) setOffset(Math.max(0, Math.ceil(data.total / pageSize) - 1) * pageSize)
         else setPage(data)
       })
-      .catch((error: Error) => { if (!cancelled) setListError(error.message) })
-    return () => { cancelled = true }
+      .catch((error: Error) => { if (!controller.signal.aborted) setListError(error.message) })
+    return () => controller.abort()
   }, [offset, revision])
 
   useEffect(() => {
     if (!selected) return
-    let text = ''
-    let bytes = 0
+    const controller = new AbortController()
     let previous = 0
     let cast: Cast | undefined
-    let stopped = false
-    const fail = (message: string) => {
-      if (stopped) return
-      stopped = true
-      subscription.close()
-      setCastError(message)
-    }
     const parseLine = (line: string) => {
       if (!line.trim()) return
       const data: unknown = JSON.parse(line)
@@ -211,40 +201,20 @@ export function ReplayPage(): JSX.Element {
       if (data[1] === 'o' || data[1] === 'r') cast.frames.push([data[0], data[1], data[2]])
       if (cast.frames.length > 500_000) throw new Error('录像事件太多，无法在浏览器播放。')
     }
-    // 服务端按块推 NDJSON 文本，块边界与换行无关，这里重新拼行
-    const consume = () => {
-      let start = 0
-      for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', start)) {
-        parseLine(text.slice(start, end))
-        start = end + 1
-      }
-      text = text.slice(start)
-      if (text.length > 1 << 20) throw new Error('录像单行过长。')
-    }
-    const subscription = stream().subscribe('terminal-replay', { id: selected.id }, {
-      onUpdate: (frame) => {
-        if (stopped || typeof frame.data !== 'string') return
-        bytes += frame.data.length
-        text += frame.data
-        try {
-          if (bytes > maxBytes) throw new Error('录像解压后超过 64 MiB，无法在浏览器播放。')
-          consume()
-        } catch (err) { fail((err as Error).message) }
-      },
-      onDone: () => {
-        if (stopped) return
-        stopped = true
-        try {
-          parseLine(text)
-          const result = cast
-          if (!result) throw new Error('录像为空。')
-          setCast(result)
-        } catch (err) { setCastError((err as Error).message) }
-      },
-      onError: (message) => fail(message === 'replay not found' ? '录像不存在，或服务尚未启用回放。' : message),
-      onClose: () => fail('实时连接中断，请重试。'),
-    })
-    return () => { stopped = true; subscription.close() }
+    fetchReplay(selected.id, parseLine, { signal: controller.signal, maxBytes })
+      .then(() => {
+        if (controller.signal.aborted) return
+        if (!cast) throw new Error('录像为空。')
+        setCast(cast)
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return
+        // 解析失败后停止继续下载
+        controller.abort()
+        if (err instanceof TerminalHttpError && err.status === 404) setCastError('录像不存在，或服务尚未启用回放。')
+        else setCastError(err instanceof Error ? err.message : '读取录像失败。')
+      })
+    return () => controller.abort()
   }, [selected])
 
   const closeReplay = () => {

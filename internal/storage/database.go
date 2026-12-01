@@ -1,26 +1,35 @@
 package storage
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
+	"time"
+	"uuid"
 
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
+	_ "modernc.org/sqlite" // registers the "sqlite" driver
 
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/internal/storage/models"
 )
 
+var bg = context.Background()
+
+// defaultTimeout is stored when a task or step is created without a timeout.
+const defaultTimeout = 24 * time.Hour
+
 // Store provides database-level operations and scoped persistence handles.
 type Store struct {
-	db *gorm.DB
+	db *sql.DB
 }
 
-// SQLiteDSN adds the application's SQLite tuning defaults for the modernc
-// driver. It leaves URI options such as mode/cache intact. Explicit tuning
-// in the supplied DSN takes precedence; use xsqlite.Open to also apply its
-// foreign-key and time handling defaults.
+// SQLiteDSN adds the application's SQLite defaults for the modernc driver:
+// tuning pragmas, foreign keys on every connection, and time.Time handling for
+// datetime columns. It leaves URI options such as mode/cache intact, and
+// explicit settings in the supplied DSN take precedence.
 func SQLiteDSN(dsn string) string {
 	name, options, _ := strings.Cut(dsn, "?")
 	params, _ := url.ParseQuery(options) // the driver reports malformed queries
@@ -35,6 +44,7 @@ func SQLiteDSN(dsn string) string {
 		{"temp_store", "MEMORY", "", ""},
 		{"locking_mode", "NORMAL", "", ""},
 		{"cache_spill", "ON", "", ""},
+		{"foreign_keys", "ON", "_foreign_keys", "_fk"},
 	} {
 		if option.shorthand != "" && (params.Has(option.shorthand) || params.Has(option.alias)) {
 			continue
@@ -52,6 +62,14 @@ func SQLiteDSN(dsn string) string {
 			defaults.Add("_pragma", option.name+"("+option.value+")")
 		}
 	}
+	// Scan datetime columns into time.Time, and write times in the format
+	// SQLite's own date functions understand.
+	if !params.Has("_texttotime") {
+		defaults.Set("_texttotime", "1")
+	}
+	if !params.Has("_time_format") {
+		defaults.Set("_time_format", "sqlite")
+	}
 	if len(defaults) == 0 {
 		return dsn
 	}
@@ -62,15 +80,22 @@ func SQLiteDSN(dsn string) string {
 	return result
 }
 
-func (d *Store) checkSQLite() error {
-	configured, ok := d.db.Dialector.(interface{ ConfiguresForeignKeys() bool })
-	if !ok || !configured.ConfiguresForeignKeys() {
-		return fmt.Errorf("storage: SQLite requires foreign_keys=ON on every connection; configure the SQLite dialector or use xsqlite.Config.ForeignKeysPerConnection for an independently configured pool")
+// Open opens the SQLite database at file with SQLiteDSN applied. The caller
+// owns the pool and sets its size.
+func Open(file string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", SQLiteDSN(file))
+	if err != nil {
+		return nil, err
 	}
-	// Check for an explicit override or misconfiguration, without treating a
-	// PRAGMA on one connection as pool-wide initialization.
+	if err = db.PingContext(bg); err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	return db, nil
+}
+
+func (d *Store) checkSQLite() error {
 	var foreignKeys int
-	if err := d.db.Raw("PRAGMA foreign_keys").Scan(&foreignKeys).Error; err != nil {
+	if err := d.db.QueryRowContext(bg, "PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
 		return fmt.Errorf("storage: check SQLite foreign_keys: %w", err)
 	}
 	if foreignKeys != 1 {
@@ -80,22 +105,27 @@ func (d *Store) checkSQLite() error {
 }
 
 func (d *Store) Name() string {
-	return d.db.Name()
+	return "sqlite"
 }
 
 // FixDatabase recovers interrupted work. The caller must exclusively own the database.
 func (d *Store) FixDatabase() error {
 	const message = "execution failed due to system error"
-	interrupted := []models.State{models.StatePending, models.StateRunning, models.StatePaused}
-	return d.db.Transaction(func(tx *gorm.DB) error {
-		tasks := tx.Model(&models.STask{}).Select("id").Where("state IN ?", interrupted)
-		if err := tx.Model(&models.SStep{}).
-			Where("task_id IN (?) AND state IN ?", tasks, []models.State{models.StateRunning, models.StatePaused}).
-			Updates(map[string]any{"state": models.StateFailed, "code": api.ExecCodeSystemErr, "message": message}).Error; err != nil {
+	interrupted := []any{models.StatePending, models.StateRunning, models.StatePaused}
+	marks := placeholders(len(interrupted))
+	now := time.Now()
+	return d.inTx(bg, func(tx *sql.Tx) error {
+		args := []any{models.StateFailed, api.ExecCodeSystemErr, message, now}
+		args = append(args, interrupted...)
+		args = append(args, models.StateRunning, models.StatePaused)
+		if _, err := tx.ExecContext(bg, `UPDATE t_step SET state = ?, code = ?, message = ?, updated_at = ?
+			WHERE task_id IN (SELECT id FROM t_task WHERE state IN (`+marks+`)) AND state IN (?, ?)`, args...); err != nil {
 			return err
 		}
-		return tx.Model(&models.STask{}).Where("state IN ?", interrupted).
-			Updates(map[string]any{"state": models.StateFailed, "message": message}).Error
+		args = append([]any{models.StateFailed, message, now}, interrupted...)
+		_, err := tx.ExecContext(bg, `UPDATE t_task SET state = ?, message = ?, updated_at = ?
+			WHERE state IN (`+marks+`)`, args...)
+		return err
 	})
 }
 
@@ -106,66 +136,125 @@ func (d *Store) Task(name string) *TaskStore {
 	}
 }
 
-func (d *Store) TaskCreate(task *models.STask) (err error) {
-	err = d.db.Create(task).Error
-	if err != nil {
-		return fmt.Errorf("save task %d error: %s", task.ID, err)
+func (d *Store) TaskCreate(task *models.STask) error {
+	now := time.Now()
+	task.ID, task.CreatedAt, task.UpdatedAt = uuid.NewV7(), now, now
+	if task.Timeout == 0 {
+		task.Timeout = defaultTimeout
 	}
-	return
+	if task.State == nil {
+		task.State = new(models.StateStopped)
+	}
+	if task.OldState == nil {
+		task.OldState = new(models.StateStopped)
+	}
+	_, err := d.db.ExecContext(bg, `INSERT INTO t_task
+		(id, created_at, updated_at, name, workdir, timeout, cleanup, message, state, old_state, s_time, e_time)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		task.ID, task.CreatedAt, task.UpdatedAt, task.Name, task.Workdir, int64(task.Timeout), task.Cleanup,
+		task.Message, *task.State, *task.OldState, task.STime, task.ETime)
+	if err != nil {
+		return fmt.Errorf("save task %s error: %w", task.Name, err)
+	}
+	return nil
 }
 
 func (d *Store) ReplayCreate(replay *models.SReplay) error {
-	return d.db.Create(replay).Error
+	now := time.Now()
+	replay.ID, replay.CreatedAt, replay.UpdatedAt = uuid.NewV7(), now, now
+	_, err := d.db.ExecContext(bg, `INSERT INTO t_replay
+		(id, created_at, updated_at, date, replay_id, file_path, size) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		replay.ID, replay.CreatedAt, replay.UpdatedAt, replay.Date, replay.ReplayID, replay.FilePath, replay.Size)
+	return err
 }
 
+// ReplayImport records recordings found on disk, skipping ones already known.
 func (d *Store) ReplayImport(rows []models.SReplay) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	return d.db.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "replay_id"}}, DoNothing: true}).CreateInBatches(&rows, 100).Error
+	return d.inTx(bg, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(bg, `INSERT INTO t_replay
+			(id, created_at, updated_at, date, replay_id, file_path, size) VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (replay_id) DO NOTHING`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		now := time.Now()
+		for _, row := range rows {
+			if _, err = stmt.ExecContext(bg, uuid.NewV7(), now, now, row.Date, row.ReplayID, row.FilePath, row.Size); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
-func (d *Store) ReplayGet(id string) (row models.SReplay, err error) {
-	err = d.db.Where("replay_id = ?", id).Take(&row).Error
+const replayColumns = "id, created_at, updated_at, date, replay_id, file_path, size"
+
+func (d *Store) scanReplay(s scanner) (row models.SReplay, err error) {
+	err = s.Scan(&row.ID, &row.CreatedAt, &row.UpdatedAt, &row.Date, &row.ReplayID, &row.FilePath, &row.Size)
 	return
 }
 
-func (d *Store) ReplayList(offset, limit int64) ([]models.SReplay, int64, error) {
-	var total int64
-	var result []models.SReplay
-	err := d.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&models.SReplay{}).Count(&total).Error; err != nil {
+// ReplayGet returns the recording with the given id, or ErrNotFound.
+func (d *Store) ReplayGet(id string) (models.SReplay, error) {
+	return d.scanReplay(d.db.QueryRowContext(bg, "SELECT "+replayColumns+" FROM t_replay WHERE replay_id = ? LIMIT 1", id))
+}
+
+func (d *Store) ReplayList(offset, limit int64) (result []models.SReplay, total int64, err error) {
+	err = d.inTx(bg, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(bg, "SELECT COUNT(*) FROM t_replay").Scan(&total); err != nil {
 			return err
 		}
 		if offset >= total {
 			return nil
 		}
-		return tx.Order("date DESC, replay_id DESC").Offset(int(offset)).Limit(int(limit)).Find(&result).Error
+		result, err = collect(bg, tx, d.scanReplay,
+			"SELECT "+replayColumns+" FROM t_replay ORDER BY date DESC, replay_id DESC LIMIT ? OFFSET ?", limit, offset)
+		return err
 	})
-	return result, total, err
+	return
 }
 
 func (d *Store) TaskCount(state models.State) (res int64) {
+	query, args := "SELECT COUNT(*) FROM t_task", []any(nil)
 	if state != models.StateAll {
-		d.db.Model(&models.STask{}).Distinct("DISTINCT name").Where("state = ?", state).Count(&res)
-		return
+		query, args = query+" WHERE state = ?", []any{state}
 	}
-	d.db.Model(&models.STask{}).Distinct("DISTINCT name").Count(&res)
+	if err := d.db.QueryRowContext(bg, query, args...).Scan(&res); err != nil {
+		slog.Error("count tasks", slog.Any("error", err))
+	}
 	return
 }
 
 func (d *Store) TaskList(page, pageSize int64, str string) (res models.STasks, total int64) {
-	query := d.db.Model(&models.STask{})
+	var where string
+	var args []any
 	if str != "" {
-		query = query.Where("name LIKE ?", str+"%")
+		where, args = " WHERE name LIKE ?", []any{str + "%"}
 	}
-	if err := query.Count(&total).Error; err != nil {
+	if err := d.db.QueryRowContext(bg, "SELECT COUNT(*) FROM t_task"+where, args...).Scan(&total); err != nil {
+		slog.Error("count tasks", slog.Any("error", err))
 		return
 	}
 	// Order by creation time before paginating; the primary key breaks ties.
-	query.Select("id, name, state, cleanup, message, s_time, e_time").
-		Order("created_at DESC, id DESC").Scopes(func(db *gorm.DB) *gorm.DB {
-		return models.Paginate(db, page, pageSize)
-	}).Find(&res)
-	return
+	query := "SELECT id, name, state, cleanup, message, s_time, e_time FROM t_task" + where + " ORDER BY created_at DESC, id DESC"
+	if limit, offset, all := models.PageBounds(page, pageSize); !all {
+		query += " LIMIT ? OFFSET ?"
+		args = append(args, limit, offset)
+	}
+	tasks, err := collect(bg, d.db, func(s scanner) (*models.STask, error) {
+		var t models.STask
+		var message sql.NullString
+		err := s.Scan(&t.ID, &t.Name, &t.State, &t.Cleanup, &message, &t.STime, &t.ETime)
+		t.Message = message.String
+		return &t, err
+	}, query, args...)
+	if err != nil {
+		slog.Error("list tasks", slog.Any("error", err))
+		return nil, total
+	}
+	return tasks, total
 }

@@ -1,18 +1,18 @@
 /**
  * 任务列表状态
  *
- * 数据来源是实时连接 /api/v1/ws 的 tasks 主题：后端每 300ms 比对一次，
- * 变化时才下发完整列表；无变化不发帧，连接由 30s 的 Ping 保活。
- *
- * 翻页与刷新都通过 subscription.update 换参数：沿用同一个 id，服务端替换
- * 会话并立刻推一份新快照，连接不中断。
+ * 后端不主动推送：每 1s 调用一次 task.list 取当前页。翻页、改页大小和
+ * 改过滤条件都会立刻重启轮询并马上取一份新数据。调用失败不会停止轮询，
+ * 连接状态切到 retrying，恢复后自动回到 live。
  * params 的字段名与后端 SPageReq 一致：page/size/prefix。
  */
 
 import { create } from 'zustand'
-import type { TaskListRes, TaskRes } from '@/types/api'
-import { stream, type StreamSubscription } from '@/api/socket'
-import { normalizeTaskList } from '@/api/task'
+import type { TaskRes } from '@/types/api'
+import { listTasks, normalizeTaskList } from '@/api/task'
+import { startPoll } from '@/api/poll'
+
+const POLL_INTERVAL = 1_000
 
 export type ConnectionState = 'idle' | 'connecting' | 'live' | 'retrying' | 'offline'
 
@@ -35,32 +35,25 @@ interface TaskListState {
   setPage: (page: number) => void
   setSize: (size: number) => void
   setPrefix: (prefix: string) => void
-  /** 重新取一次快照；实时连接已放弃时重建订阅并重新开始退避 */
+  /** 立刻重新取一次数据 */
   refetch: () => void
 }
 
-/** 模块级持有订阅：store 只存可序列化状态，连接实例不进 state */
-let subscription: StreamSubscription | null = null
+/** 模块级持有轮询的取消函数：store 只存可序列化状态 */
+let stopPolling: (() => void) | null = null
 
 export const useTaskListStore = create<TaskListState>((set, get) => {
-  /**
-   * 按当前分页条件建立或刷新订阅。
-   * 首次建立，之后走 update 换参数：连接不复用也不中断，只是服务端换了会话。
-   */
-  const resubscribe = (): void => {
+  /** 按当前分页条件重启轮询，并立刻取一次 */
+  const restart = (): void => {
+    stopPolling?.()
     const { page, size, prefix } = get()
-    if (subscription) {
-      subscription.update({ page, size, prefix })
-      return
-    }
-    subscription = stream().subscribe('tasks', { page, size, prefix }, {
-      onOpen: () => set({ connection: 'live', error: null }),
-      onUpdate: (frame) => {
+    stopPolling = startPoll(async () => {
+      try {
+        const list = await listTasks({ page, size, prefix })
         const current = get()
-        const list = (frame.data as TaskListRes | undefined) ?? null
-        const data = normalizeTaskList(list, { page: current.page, size: current.size })
-        // 翻页后，先前页码的推送可能仍在途中
-        if (data.current !== current.page || data.size !== current.size) return
+        // 条件已变（翻页等）：这一轮的结果作废，新的轮询会接手
+        if (current.page !== page || current.size !== size || current.prefix !== prefix) return true
+        const data = normalizeTaskList(list, { page, size })
         set({
           tasks: data.tasks,
           totalPages: data.totalPages,
@@ -68,16 +61,22 @@ export const useTaskListStore = create<TaskListState>((set, get) => {
           error: null,
           connection: 'live',
         })
-      },
-      onError: (message) => set({ connection: 'offline', loading: false, error: message }),
-      onClose: () => set({ connection: 'retrying' }),
-    })
+      } catch (reason) {
+        set({
+          loading: false,
+          error: reason instanceof Error ? reason.message : '请求失败',
+          connection: 'retrying',
+        })
+      }
+      return false
+    }, POLL_INTERVAL)
   }
 
-  /** 翻页 / 改过滤条件后重新订阅；尚未 connect 时不该由翻页动作去建连接。 */
+  /** 翻页 / 改过滤条件后重启；尚未 connect 时不该由翻页动作去启动轮询 */
   const pushQuery = (): void => {
-    if (!subscription) return
-    resubscribe()
+    if (!stopPolling) return
+    set({ loading: true })
+    restart()
   }
 
   return {
@@ -91,14 +90,14 @@ export const useTaskListStore = create<TaskListState>((set, get) => {
     connection: 'idle',
 
     connect: () => {
-      if (subscription) return
+      if (stopPolling) return
       set({ connection: 'connecting', loading: true })
-      resubscribe()
+      restart()
     },
 
     disconnect: () => {
-      subscription?.close()
-      subscription = null
+      stopPolling?.()
+      stopPolling = null
       set({ connection: 'idle' })
     },
 
@@ -120,12 +119,7 @@ export const useTaskListStore = create<TaskListState>((set, get) => {
 
     refetch: () => {
       set({ loading: true, error: null })
-      // 退避耗尽后订阅已放弃，重建一个才能重新开始重连
-      if (get().connection === 'offline') {
-        subscription?.close()
-        subscription = null
-      }
-      resubscribe()
+      restart()
     },
   }
 })

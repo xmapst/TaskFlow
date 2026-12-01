@@ -185,8 +185,9 @@ func (g *offerGate) filter(data []byte, authorize func(*ZFileInfo) error) ([]byt
 	return out, nil
 }
 
-// lrzsz can request a window acknowledgment with an empty ZCRCQ after
-// terminating ZDATA with ZCRCE. Accept only that exact checksummed packet.
+// checkEmptyAck handles the window acknowledgment lrzsz can request with an
+// empty ZCRCQ after terminating ZDATA with ZCRCE. Only that exact checksummed
+// packet is accepted.
 func (g *offerGate) checkEmptyAck() (ok, complete bool) {
 	if len(g.emptyAck) > sessionHeaderBufferLimit {
 		return false, false

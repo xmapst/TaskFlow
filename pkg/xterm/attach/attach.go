@@ -94,6 +94,17 @@ func Attach(ctx context.Context, term Terminal, client Attachment, opts ...Optio
 
 	err := awaitSession(ctx, input, output, exited, cfg.exitGrace)
 	if observer, ok := client.(interface{ OnExit(uint32) }); ok {
+		// A PTY hangup can precede Wait reaping the child. Give it time to
+		// report the exit status before canceling the process wait.
+		if err == nil && ctx.Err() == nil {
+			timer := time.NewTimer(cfg.exitGrace)
+			select {
+			case <-exited:
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
 		select {
 		case <-exited:
 			if exitErr == nil {

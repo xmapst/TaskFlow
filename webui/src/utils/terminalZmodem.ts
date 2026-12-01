@@ -115,6 +115,7 @@ export function terminalZmodem(options: {
   let downloads: TransferState['downloads'] = []
   let pending = new Uint8Array(0)
   let detecting = false
+  let canceledTransfer = false
 
   let progress: TransferState['progress']
   function update(nextMode: TransferState['mode'], text: string) {
@@ -138,6 +139,8 @@ export function terminalZmodem(options: {
   function stopTransfer(text: string, reason: string, error?: unknown) {
     const current = active
     if (!current) return
+    canceledTransfer = !disposed && reason !== 'socket_closed'
+    pending = new Uint8Array(0)
     report('transfer stopped', { reason, errorType: error instanceof TypeError ? 'TypeError' : typeof error })
     active = undefined
     uploadSession = undefined
@@ -148,6 +151,7 @@ export function terminalZmodem(options: {
     try {
       current.session.abort()
     } finally {
+      sentry = createSentry()
       update('idle', text)
     }
   }
@@ -368,6 +372,9 @@ export function terminalZmodem(options: {
     get busy() { return !!active },
     consume(data: ArrayBuffer) {
       if (disposed) return
+      // After a local cancel the server is still draining the transfer. Binary
+      // frames carry no protocol marker, so drop everything until cancelDone().
+      if (canceledTransfer) return
       try {
         if (active) receivedBytes += data.byteLength
         keepAlive()
@@ -436,6 +443,9 @@ export function terminalZmodem(options: {
       pending = new Uint8Array(0)
       stopTransfer('连接已断开，文件传输中止。', 'socket_closed')
     },
+    // The server drained the canceled transfer: frames still marked as protocol
+    // are over, so the next ones are terminal output again.
+    cancelDone() { canceledTransfer = false },
     clearDownloads,
     dispose() {
       disposed = true

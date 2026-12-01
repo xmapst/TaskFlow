@@ -196,8 +196,8 @@ func (a dockerAuth) authConfig() registry.AuthConfig {
 		IdentityToken: a.IdentityToken,
 		RegistryToken: a.RegistryToken,
 	}
-	// Older configs (and every `docker login` before credential stores) keep
-	// "user:password" base64-encoded in auth.
+	// Docker config files without a credential store keep "user:password"
+	// base64-encoded in auth.
 	if auth.Username == "" && a.Auth != "" {
 		if user, pass, ok := decodeAuth(a.Auth); ok {
 			auth.Username, auth.Password = user, pass

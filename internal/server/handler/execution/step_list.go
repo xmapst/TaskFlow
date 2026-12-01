@@ -14,7 +14,7 @@ import (
 
 // ListSteps 返回任务的步骤列表。
 // @Summary		列表
-// @Description	获取指定任务的步骤列表；实时列表订阅走 /api/v1/ws 的 steps 主题
+// @Description	获取指定任务的步骤列表；服务端不主动推送，需要实时状态时由客户端轮询
 // @Tags		步骤
 // @Produce		application/json,application/yaml
 // @Param		task path string true "任务名称"
@@ -77,7 +77,7 @@ func (h *Handler) querySteps(taskName string) (code api.Code, data iproto.SSteps
 	return h.convertState(task.State.OrUnknown()), data, errors.New(task.Message)
 }
 
-// 按存储顺序遍历步骤，先输出每个步骤的依赖。
+// orderStepsByDependency 按存储顺序遍历步骤，先输出每个步骤的依赖。
 func (h *Handler) orderStepsByDependency(steps iproto.SStepsRes) iproto.SStepsRes {
 	byName := make(map[string]*iproto.SStepRes, len(steps))
 	for _, step := range steps {

@@ -53,7 +53,9 @@ export function EventsPage(): JSX.Element {
       return (
         event.task.toLowerCase().includes(trimmed) ||
         event.step.toLowerCase().includes(trimmed) ||
-        event.action.toLowerCase().includes(trimmed)
+        event.action.toLowerCase().includes(trimmed) ||
+        event.kind.toLowerCase().includes(trimmed) ||
+        event.reason.toLowerCase().includes(trimmed)
       )
     })
   }, [events, level, keyword])
@@ -112,13 +114,22 @@ export function EventsPage(): JSX.Element {
           ),
       },
       {
-        title: '内容',
+        title: '事件',
         dataIndex: 'action',
-        render: (_value, event) => (
-          <Tooltip content={event.raw} mini>
-            <span className="ev-action u-truncate">{event.action}</span>
-          </Tooltip>
-        ),
+        width: 120,
+        render: (_value, event) => <span className="ev-action u-truncate">{event.action}</span>,
+      },
+      {
+        title: '原因',
+        dataIndex: 'reason',
+        render: (_value, event) =>
+          event.reason ? (
+            <Tooltip content={event.reason} mini>
+              <span className="ev-action u-truncate">{event.reason}</span>
+            </Tooltip>
+          ) : (
+            <span className="ev-muted">—</span>
+          ),
       },
     ],
     [navigate],
@@ -128,7 +139,7 @@ export function EventsPage(): JSX.Element {
     <ListToolbar left={<>
         <Input.Search
           allowClear
-          placeholder="搜索任务、步骤或内容"
+          placeholder="搜索任务、步骤、事件或原因"
           value={keyword}
           onChange={setKeyword}
           className="ev-toolbar__search"

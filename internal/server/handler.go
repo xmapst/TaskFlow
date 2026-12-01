@@ -1,9 +1,7 @@
 package server
 
 import (
-	"embed"
 	"fmt"
-	"io/fs"
 	"net/http"
 	_ "net/http/pprof"
 	"runtime"
@@ -11,18 +9,18 @@ import (
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/httpx"
 	"github.com/xmapst/taskflow/api/iproto"
+	"github.com/xmapst/taskflow/api/wsrpc"
 	"github.com/xmapst/taskflow/internal/config"
+	"github.com/xmapst/taskflow/internal/server/handler/callback"
 	"github.com/xmapst/taskflow/internal/server/handler/event"
 	"github.com/xmapst/taskflow/internal/server/handler/execution"
 	"github.com/xmapst/taskflow/internal/server/handler/system"
 	"github.com/xmapst/taskflow/internal/server/handler/terminal"
 	"github.com/xmapst/taskflow/internal/server/handler/workspace"
 	"github.com/xmapst/taskflow/internal/server/middleware"
+	"github.com/xmapst/taskflow/internal/server/rpc"
 	"github.com/xmapst/taskflow/pkg/utility"
 )
-
-//go:embed static/index.html static/assets/*
-var frontendFS embed.FS
 
 // newHandler registers HTTP routes.
 // @title			TaskFlow API
@@ -47,15 +45,14 @@ func (p *Server) newHandler() (http.Handler, error) {
 		tasks:      &execution.Handler{},
 		workspaces: &workspace.Handler{WorkspaceDir: config.App.WorkspaceDir()},
 		terminals:  &terminal.Handler{ReplayDir: config.App.ReplayDir()},
-		streams:    httpx.NewStreamRegistry(),
 	}
 	mounts := []func(*routes) error{
 		p.mountFrontend,
 		p.mountProbes,
 		p.mountFiles,
-		p.mountStream,
+		p.mountRPC,
 		p.mountSystem,
-		p.mountApprovals,
+		p.mountCallbacks,
 		p.mountTasks,
 		p.mountWorkspace,
 		p.mountTerminal,
@@ -84,19 +81,17 @@ type routes struct {
 	tasks      *execution.Handler
 	workspaces *workspace.Handler
 	terminals  *terminal.Handler
-	streams    *httpx.StreamRegistry
 }
 
 // mountFrontend serves the embedded web UI. HashRouter handles page paths in
 // the browser; the fragment never reaches Go.
 func (p *Server) mountFrontend(r *routes) error {
-	root, err := fs.Sub(frontendFS, "static")
+	ui, err := newFrontend()
 	if err != nil {
 		return err
 	}
-	frontend := http.FileServerFS(root)
-	r.mux.Handle("GET /{$}", frontend)
-	r.mux.Handle("GET /assets/", frontend)
+	r.mux.Handle("GET /{$}", ui)
+	r.mux.Handle("GET /assets/", ui)
 	return nil
 }
 
@@ -119,46 +114,22 @@ func (p *Server) mountFiles(r *routes) error {
 	return nil
 }
 
-// mountStream registers the WebSocket for multiplexed subscriptions and RPC.
-//
-// The client sends one JSON request per text frame:
-//
-//	{"id":"<id>","action":"subscribe","topic":"<topic>","params":{...}}
-//	{"id":"<id>","action":"unsubscribe"}
-//	{"id":"<id>","action":"call","method":"<method>","params":{...}}
-//
-// The server answers with JSON frames: "update" (a new value for a
-// subscription), "result" (the reply to a call), "error" and finally "done" for
-// a subscription that will not produce anything else.
-//
-// Topics: event, system, tasks, task, steps, step, step-log, terminal-sessions,
-// terminal-watch, terminal-replay. Methods: task.create, task.manage,
-// task.delete, task.dump, step.manage, system.update, terminal.disconnect,
-// replay.list.
-//
-// The workspace stays on HTTP, and the interactive shell stays on its own
-// socket: a PTY carries raw binary frames, which is not something this
-// multiplexed JSON connection should mix in.
-func (p *Server) mountStream(r *routes) error {
-	r.events.RegisterStream(r.streams)
-	r.systems.RegisterStream(r.streams)
-	r.tasks.RegisterStream(r.streams)
-	r.terminals.RegisterStream(r.streams)
-	r.mux.HandleFunc("GET /api/v1/ws", r.streams.Serve)
+// mountRPC registers the unified JSON-RPC WebSocket. The server never pushes
+// task, step or log data: those are plain calls, and the step log is read
+// incrementally through an offset. Only the event and system feeds are
+// subscriptions. Terminals are not part of it; see mountTerminal.
+func (p *Server) mountRPC(r *routes) error {
+	router := wsrpc.NewRouter()
+	if err := rpc.Register(router, r.events, r.systems, r.tasks, r.workspaces); err != nil {
+		return err
+	}
+	p.rpc = wsrpc.NewServer(router)
+	r.mux.Handle("GET /api/v1/ws", p.rpc)
 	return nil
 }
 
 func (p *Server) mountSystem(r *routes) error {
 	r.mux.HandleFunc("GET /api/v1/system", r.systems.GetSystemConfig)
-	return nil
-}
-
-// mountApprovals registers the callback endpoints that approval steps call
-// back into. Both verbs are accepted because the task definition decides which
-// one the remote side uses.
-func (p *Server) mountApprovals(r *routes) error {
-	r.mux.HandleFunc("POST /api/v1/approval/callback", r.tasks.ApprovalCallback)
-	r.mux.HandleFunc("PUT /api/v1/approval/callback", r.tasks.ApprovalCallback)
 	return nil
 }
 
@@ -183,21 +154,16 @@ func (p *Server) mountWorkspace(r *routes) error {
 	return nil
 }
 
-// mountTerminal registers the interactive shell channel, the terminal HTTP
-// surface and indexes the recordings.
-//
-// The shell keeps its own socket because it carries raw PTY frames; the live
-// feeds (session list, watch, replay, disconnect) also ride the shared
-// /api/v1/ws. The HTTP routes below are the same data for plain clients: the
-// session list and the recording index are one-shot JSON, watch and replay are
-// NDJSON line streams.
+// mountTerminal registers the interactive shell WebSocket (raw PTY frames), the
+// terminal HTTP surface and indexes the recordings. The session list and the
+// recording index are one-shot JSON; watch and replay are NDJSON line streams.
 func (p *Server) mountTerminal(r *routes) error {
 	if err := r.terminals.ImportReplays(); err != nil {
 		return fmt.Errorf("import terminal recordings: %w", err)
 	}
 	r.mux.HandleFunc("GET /api/v1/terminal", r.terminals.OpenTerminal)
-	r.mux.HandleFunc("GET /api/v1/terminal/sessions", r.terminals.ListWebShellSessionsHTTP)
-	r.mux.HandleFunc("DELETE /api/v1/terminal/sessions/{id}", r.terminals.DisconnectWebShellHTTP)
+	r.mux.HandleFunc("GET /api/v1/terminal/sessions", r.terminals.ListWebShellSessions)
+	r.mux.HandleFunc("DELETE /api/v1/terminal/sessions/{id}", r.terminals.DisconnectWebShell)
 	r.mux.HandleFunc("GET /api/v1/terminal/sessions/{id}/watch", r.terminals.WatchWebShell)
 	r.mux.HandleFunc("GET /api/v1/terminal/replays", r.terminals.ListTerminalReplays)
 	r.mux.HandleFunc("GET /api/v1/terminal/replays/{id}", r.terminals.GetTerminalReplay)
@@ -256,4 +222,14 @@ func (p *Server) version(w http.ResponseWriter, r *http.Request) {
 			Email: utility.UserEmail,
 		},
 	}))
+}
+
+// mountCallbacks registers the common callback endpoint and its built-in
+// callback types. Both verbs are accepted because callback producers may use
+// either method.
+func (p *Server) mountCallbacks(r *routes) error {
+	handler := callback.Handler{iproto.CallbackKindApproval: callback.Approval}
+	r.mux.Handle("POST /api/v1/callback", handler)
+	r.mux.Handle("PUT /api/v1/callback", handler)
+	return nil
 }

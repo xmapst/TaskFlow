@@ -15,7 +15,9 @@ import (
 	"github.com/xmapst/xdag"
 
 	"github.com/xmapst/taskflow/api"
+	"github.com/xmapst/taskflow/api/iproto"
 	"github.com/xmapst/taskflow/internal/config"
+	"github.com/xmapst/taskflow/internal/event"
 	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/internal/storage/models"
 	"github.com/xmapst/taskflow/pkg/utility"
@@ -67,6 +69,7 @@ func (w *Worker) newTaskRun(taskName string, runID uuid.UUID) (_ *sTask, err err
 				STime:    new(time.Now()),
 				ETime:    new(time.Now()),
 			})
+			event.Send(iproto.EventFailed, t.taskName, "", err.Error())
 			// Release ownership only after the final database write and directory cleanup.
 			t.cleanup()
 		}
@@ -120,7 +123,13 @@ func (t *sTask) Execute() (err error) {
 	t.mu.Unlock()
 	if err != nil {
 		t.Stop()
+		event.Send(iproto.EventError, t.taskName, "", err.Error())
 		return err
+	}
+	if t.scheduler.Suspended() {
+		event.Send(iproto.EventPaused, t.taskName, "", initial.Message)
+	} else {
+		event.Send(iproto.EventExecute, t.taskName, "", "")
 	}
 
 	res := new(models.STaskUpdate)
@@ -158,6 +167,11 @@ func (t *sTask) Execute() (err error) {
 				slog.String("task", t.taskName),
 				slog.Any("error", updErr),
 			)
+		}
+		if err != nil {
+			event.Send(endKind(err), t.taskName, "", res.Message)
+		} else {
+			event.Send(iproto.EventSucceeded, t.taskName, "", res.Message)
 		}
 	}()
 
@@ -203,6 +217,18 @@ func (t *sTask) Execute() (err error) {
 	return nil
 }
 
+// endKind tells a task that was killed or ran out of time from one that failed.
+func endKind(err error) iproto.EventKind {
+	switch {
+	case errors.Is(err, api.ErrExecTimeOut):
+		return iproto.EventTimeout
+	case errors.Is(err, api.ErrExecKilled):
+		return iproto.EventKilled
+	default:
+		return iproto.EventFailed
+	}
+}
+
 // Stop cancels through xdag and waits until task bodies have released resources.
 func (t *sTask) Stop() {
 	t.mu.Lock()
@@ -237,6 +263,8 @@ func (t *sTask) discardQueued() {
 				slog.String("task", t.taskName),
 				slog.Any("error", err),
 			)
+		} else {
+			event.Send(iproto.EventKilled, t.taskName, "", "task canceled before execution")
 		}
 		t.cleanup()
 	})
@@ -262,8 +290,9 @@ func (t *sTask) cleanup() {
 	})
 }
 
-// xdag deliberately does not invoke hooks for skipped or pre-canceled tasks.
-// Persist these terminal states here instead of leaving their rows pending.
+// finalizeSteps persists the terminal state of steps that never ran. xdag
+// deliberately does not invoke hooks for skipped or pre-canceled tasks, so they
+// are recorded here instead of being left pending.
 func (t *sTask) finalizeSteps(ctx context.Context) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -320,6 +349,13 @@ func (t *sTask) finalizeSteps(ctx context.Context) {
 				slog.String("step", name),
 				slog.Any("error", err),
 			)
+			continue
+		}
+		// Execute 已经宣布过结果的步骤不再重复；其余（被取消、被跳过、
+		// 执行前失败）没有经过 Execute，在这里补发终态事件。
+		if !step.terminal {
+			step.terminal = true
+			event.Send(completionKind(update), t.taskName, name, update.Message)
 		}
 	}
 }

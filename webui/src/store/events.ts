@@ -2,19 +2,13 @@
  * 事件中心状态
  *
  * 走实时连接 /api/v1/ws 的 event 主题，帧里的 data 形如
- *   { "seq": 42, "text": "<task> <step> Execute" }
- * text 是一行纯文本，seq 是服务端的事件序号，用于断线后从断点续传：
+ *   { "seq": 42, "kind": "failed", "task": "t1", "step": "s1",
+ *     "reason": "step has been canceled", "at": 1735000000000000000 }
+ * kind 是事件类型（见 EventKind），task/step 指明对象（任务级事件 step 为空），
+ * reason 是原因（错误或结果消息，kind 本身足够说明时为空），at 是后端发生时间（纳秒）。
+ * seq 是服务端的事件序号，用于断线后从断点续传：
  * 重连时带上 { since: 上一次看到的 seq }，服务端先把断线期间的事件补发过来。
- * 序号出现跳跃说明中间的事件已经过期或被丢弃。事件文本示例：
- *   "<task> Stop"                    —— 任务结束（worker/task.go）
- *   "<task> <step> PreExecution"     —— 步骤准备
- *   "<task> <step> Execute"          —— 步骤开始执行
- *   "<task> <step> Stop"             —— 步骤结束
- *   "<task> <step> error <err>"      —— 步骤报错
- *   "<task> <step> <message>"        —— 步骤执行结果消息
- *
- * 由于任务名与步骤名本身不含空格（后端用正则 [^a-zA-Z\p{Han}0-9\-_.~]
- * 过滤，空格会被剔除），可以安全地按空格切分前两段。
+ * 序号出现跳跃说明中间的事件已经过期或被丢弃。
  *
  * 该 store 全局常驻：事件流是应用级信息，切换页面不应中断，
  * 否则会漏掉期间发生的事件。
@@ -26,17 +20,60 @@ import { stream, type StreamSubscription } from '@/api/socket'
 /** 事件语义分类，决定展示配色 */
 export type EventLevel = 'info' | 'success' | 'error' | 'progress'
 
+/** 后端事件类型，与 internal/event 的 Kind 一一对应 */
+export type EventKind =
+  | 'queued'
+  | 'pre_execution'
+  | 'execute'
+  | 'succeeded'
+  | 'failed'
+  | 'killed'
+  | 'timeout'
+  | 'retry'
+  | 'paused'
+  | 'resumed'
+  | 'skipped'
+  | 'waiting_approval'
+  | 'approved'
+  | 'rejected'
+  | 'error'
+  | 'post_execution'
+
+/** 事件类型的展示名与语义分类 */
+export const EVENT_KIND_META: Record<EventKind, { label: string; level: EventLevel }> = {
+  queued: { label: '已入队', level: 'info' },
+  pre_execution: { label: '准备执行', level: 'progress' },
+  execute: { label: '开始执行', level: 'progress' },
+  succeeded: { label: '执行成功', level: 'success' },
+  failed: { label: '执行失败', level: 'error' },
+  killed: { label: '已终止', level: 'error' },
+  timeout: { label: '执行超时', level: 'error' },
+  retry: { label: '等待重试', level: 'info' },
+  paused: { label: '已暂停', level: 'info' },
+  resumed: { label: '已恢复', level: 'progress' },
+  skipped: { label: '已跳过', level: 'info' },
+  waiting_approval: { label: '等待审批', level: 'progress' },
+  approved: { label: '审批通过', level: 'success' },
+  rejected: { label: '审批拒绝', level: 'error' },
+  error: { label: '内部错误', level: 'error' },
+  post_execution: { label: '执行收尾', level: 'progress' },
+}
+
 export interface AppEvent {
-  /** 单调递增序号，作为列表 key */
+  /** 服务端事件序号，作为列表 key */
   id: number
-  /** 本地接收时间（毫秒） */
+  /** 事件发生时间（毫秒） */
   at: number
+  /** 事件类型；后端新增而前端未知的类型原样保留 */
+  kind: string
   /** 涉及的任务名 */
   task: string
   /** 涉及的步骤名；任务级事件为空 */
   step: string
-  /** 事件动作或消息主体 */
+  /** 事件类型的展示名 */
   action: string
+  /** 原因：错误或结果消息，可能为空 */
+  reason: string
   /** 原始文本，用于复制与排查 */
   raw: string
   level: EventLevel
@@ -48,41 +85,38 @@ const MAX_EVENTS = 500
 /** 服务端事件帧 */
 interface EventFrame {
   seq?: unknown
-  text?: unknown
+  kind?: unknown
+  task?: unknown
+  step?: unknown
+  reason?: unknown
+  at?: unknown
 }
 
-/** 从事件文本推断语义分类 */
-function classify(action: string): EventLevel {
-  const lower = action.toLowerCase()
-  if (lower.startsWith('error') || lower.includes('failed')) return 'error'
-  if (lower === 'stop' || lower.includes('success')) return 'success'
-  if (lower === 'execute' || lower === 'preexecution' || lower === 'postexecution') return 'progress'
-  return 'info'
-}
-
-let sequence = 0
-
-/** 解析后端事件文本 */
-export function parseEvent(raw: string): AppEvent {
-  const text = raw.trim()
-  const parts = text.split(/\s+/)
-  const task = parts[0] ?? ''
-  // 只有两段时是任务级事件（如 "<task> Stop"），第二段即动作
-  const isTaskLevel = parts.length <= 2
-  const step = isTaskLevel ? '' : (parts[1] ?? '')
-  const action = isTaskLevel ? (parts[1] ?? '') : parts.slice(2).join(' ')
-
-  sequence += 1
+/** 把后端事件帧转成界面事件；缺少 kind 或 task 的帧无效 */
+export function toEvent(frame: EventFrame, fallbackId: number): AppEvent | null {
+  if (typeof frame.kind !== 'string' || typeof frame.task !== 'string' || !frame.kind || !frame.task) {
+    return null
+  }
+  const step = typeof frame.step === 'string' ? frame.step : ''
+  const reason = typeof frame.reason === 'string' ? frame.reason : ''
+  const meta = EVENT_KIND_META[frame.kind as EventKind]
+  const action = meta?.label ?? frame.kind
+  const at = typeof frame.at === 'number' && frame.at > 0 ? Math.floor(frame.at / 1e6) : Date.now()
+  const subject = step ? `${frame.task} ${step}` : frame.task
   return {
-    id: sequence,
-    at: Date.now(),
-    task,
+    id: typeof frame.seq === 'number' ? frame.seq : fallbackId,
+    at,
+    kind: frame.kind,
+    task: frame.task,
     step,
     action,
-    raw: text,
-    level: classify(action),
+    reason,
+    raw: reason ? `${subject} ${frame.kind}: ${reason}` : `${subject} ${frame.kind}`,
+    level: meta?.level ?? 'info',
   }
 }
+
+let localId = 0
 
 interface EventState {
   events: AppEvent[]
@@ -118,16 +152,17 @@ export const useEventStore = create<EventState>((set, get) => ({
 
   connect: () => {
     if (subscription) return
-    subscription = stream().subscribe('event', cursor(), {
+    subscription = stream().subscribe('event.watch', cursor(), {
       onOpen: () => set({ live: true }),
       onUpdate: (frame) => {
         const payload = frame.data as EventFrame | null | undefined
         // 游标先推进：暂停只影响是否入列表，不该让重连去补已经看过的事件
         if (typeof payload?.seq === 'number' && payload.seq > lastSeq) lastSeq = payload.seq
         if (get().paused) return
-        const raw = typeof payload?.text === 'string' ? payload.text : ''
-        if (!raw) return
-        const event = parseEvent(raw)
+        if (!payload) return
+        localId -= 1
+        const event = toEvent(payload, localId)
+        if (!event) return
         set((state) => {
           const next = [event, ...state.events]
           return {

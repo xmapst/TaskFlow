@@ -21,7 +21,7 @@ const terminalWSReadLimit = 3 << 20 // 3 MiB per inbound WebSocket message.
 
 // OpenTerminal upgrades a WebShell connection. Istio handles authentication and authorization.
 // @Summary		连接 WebShell
-// @Description	通过 WebSocket 连接终端。可用查询参数 cols、rows（各 1 至 1000）指定初始尺寸，缺省或无效时为 80x24。普通二进制帧传输终端数据，客户端使用 JSON 文本帧（cols、rows）调整尺寸。服务端宣布 {"zmodem":true}，ZMODEM 帧会经过 PTY 交给 Shell 中的 rz/sz 程序；协议流由终端审计过滤器识别并从录像文本中剔除。
+// @Description	通过 WebSocket 连接终端。可用查询参数 cols、rows（各 1 至 1000）指定初始尺寸，缺省或无效时为 80x24。普通二进制帧传输终端数据，客户端使用 JSON 文本帧（cols、rows）调整尺寸。服务端宣布 {"zmodem":true}，随后发送会话须知 {"banner":"本次会话正在录像，输入的命令会逐条记入审计"}（未启用录像时文案为“未录像”）；ZMODEM 帧会经过 PTY 交给 Shell 中的 rz/sz 程序；协议流由终端审计过滤器识别并从录像文本中剔除。
 // @Tags		终端
 // @Param		cols query int false "初始列数（1 至 1000）"
 // @Param		rows query int false "初始行数（1 至 1000）"
@@ -60,6 +60,13 @@ func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := ws.Write(s.ctx, websocket.MessageText, bannerFrame(recording != nil)); err != nil {
+		slog.DebugContext(s.ctx, "WebShell banner failed", slog.Any("error", err))
+		if recording != nil {
+			_ = recording.finish(true)
+		}
+		return
+	}
 	opts := []xterm.Option{xterm.WithCommandAuditor(h.auditCommand), xterm.WithFileAuditor(s.auditFile)}
 	if cols, rows, ok := initialSize(r); ok {
 		opts = append(opts, xterm.WithSize(cols, rows))
@@ -88,6 +95,20 @@ func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
 // maxTerminalDim bounds a client-supplied dimension; it matches the limit for
 // later resize messages.
 const maxTerminalDim = 1000
+
+// bannerFrame is the JSON text frame announcing the session policy right after
+// the connection opens. The wording follows what the server actually does:
+// commands are always audited, the recording depends on the replay directory.
+func bannerFrame(recording bool) []byte {
+	text := "本次会话正在录像，输入的命令会逐条记入审计"
+	if !recording {
+		text = "本次会话未录像，输入的命令仍会逐条记入审计"
+	}
+	frame, _ := json.Marshal(struct {
+		Banner string `json:"banner"`
+	}{text})
+	return frame
+}
 
 // initialSize reads the browser's terminal size from the cols and rows query
 // parameters. Both must be present and within 1..maxTerminalDim; otherwise the
@@ -169,6 +190,24 @@ func (s *session) OnSend(ctx context.Context, data []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	return s.ws.Write(ctx, websocket.MessageBinary, data)
+}
+
+// OnCancelDrained tells the browser that a cancelled ZMODEM transfer has been
+// fully drained, so it can accept keyboard input again. It is a JSON text frame
+// on the same WebSocket: {"zmodemCancelDone":true,"reason":"..."}.
+func (s *session) OnCancelDrained(reason string) {
+	payload, err := json.Marshal(struct {
+		CancelDone bool   `json:"zmodemCancelDone"`
+		Reason     string `json:"reason,omitempty"`
+	}{true, reason})
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	defer cancel()
+	if err := s.ws.Write(ctx, websocket.MessageText, payload); err != nil {
+		slog.DebugContext(s.ctx, "WebShell ZMODEM cancel notification failed", slog.Any("error", err))
+	}
 }
 
 func (s *session) OnFinish(err error) {

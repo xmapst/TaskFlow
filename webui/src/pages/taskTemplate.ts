@@ -231,7 +231,7 @@ step:
         query:
           project: demo
       callback:
-        url: https://runner.example.com/api/v1/approval/callback
+        url: https://runner.example.com/api/v1/callback
         approved: PASS
         rejected: DENY
 

@@ -17,7 +17,7 @@ TaskFlow 是一个跨平台任务编排与执行服务，通过 API 定义和运
 - [x] 基于 DAG 编排和执行任务
 - [x] 支持强制终止、暂停、恢复任务或步骤
 - [x] 支持为任务或步骤设置超时
-- [x] 按任务隔离工作目录，支持浏览、上传和下载文件
+- [x] 按任务隔离工作目录，支持浏览、下载和删除文件
 - [x] 支持通过 `--self_url` 配置自更新
 - [x] 支持 WebShell
 - [x] 支持外部审批步骤
@@ -100,17 +100,90 @@ make
 
 ## API 请求示例
 
+连接 `ws://localhost:2376/api/v1/ws`，每条 WebSocket 文本消息发送一个 JSON-RPC 2.0 请求、通知或批次。下面的 JSON 对象分别发送。返回的 `id` 与对应请求一致。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"task.list","params":{"page":1,"size":15}}
+{"jsonrpc":"2.0","id":2,"method":"task.get","params":{"task":"example"}}
+{"jsonrpc":"2.0","id":3,"method":"workspace.get","params":{"task":"example","path":""}}
+{"jsonrpc":"2.0","id":4,"method":"system.get"}
+{"jsonrpc":"2.0","id":5,"method":"system.update","params":{"size":8}}
+{"jsonrpc":"2.0","id":6,"method":"step.log","params":{"task":"example","step":"prepare"}}
+{"jsonrpc":"2.0","id":7,"method":"task.manage","params":{"task":"example","action":"pause","duration":"5m"}}
+{"jsonrpc":"2.0","id":8,"method":"step.manage","params":{"task":"example","step":"prepare","action":"resume"}}
+```
+
+服务端只对 `event.watch` 和 `system.watch` 提供订阅；任务、步骤、日志和工作区都是普通调用，客户端按需轮询。订阅方法返回 `{"subscription":"sub-1"}`。客户端反复调用 `rpc.next`，每次传入 `{"subscription":"sub-1"}`，收到 `{"data":…}` 后处理数据再发起下一次读取。约 20 秒无更新时返回 `{"idle":true}`，可继续读取。流结束时返回 `{"done":true}`，读取失败时返回 JSON-RPC 错误。使用 `rpc.unsubscribe` 取消订阅。同一订阅只允许一个读取请求在途。
+
+| 功能 | 方法 |
+| --- | --- |
+| 服务信息 | `version.get`、`health.get`、`rpc.ping` |
+| 系统 | `system.get`、`system.update`、`system.watch` |
+| 任务 | `task.list`、`task.get`、`task.create`、`task.manage`、`task.delete`、`task.dump` |
+| 步骤 | `step.list`、`step.get`、`step.manage`、`step.log` |
+| 事件 | `event.watch`，可用 `since` 恢复事件序号 |
+| 工作区 | `workspace.get`、`workspace.delete` |
+
+终端不在统一 WebSocket 内，见下文「WebShell 工作台」。文件上传使用 tusd 断点续传端点 `/api/v1/files/`，元数据 `task_name` 指定目标任务工作区。
+
+`step.log` 通过 `offset` 获取增量：不传 `offset` 返回完整快照；传 `-1` 从头开始；传已读到的最后一行行号则只返回行号更大的行。步骤处于终态（`code` 为 1000/1002/1006 等）且没有新行时，说明日志已完整，客户端可停止轮询。
+
+`workspace.get` 返回目录列表或最多 256 KiB 的文件数据。文件结果以 Base64 传输；客户端将返回的 `offset` 用于下一次请求，直到 `eof`。
+
+`task.get`、`step.list`、`step.get`、`step.log` 和 `system.watch` 的结果沿用 HTTP 接口的 `{code, message, timestamp, data}` 信封：`code` 是对象的执行状态（成功、运行中、失败、已暂停等），`message` 只在有错误或附加说明时非空。
+
+`event.watch` 的每一帧是一个结构化事件：
+
+```json
+{"seq": 42, "kind": "failed", "task": "t1", "step": "s1", "reason": "step has been canceled", "at": 1735000000000000000}
+```
+
+- `kind`：事件类型，任务和步骤共用同一组取值：
+  - `queued`：任务已被工作池接收，等待执行。
+  - `pre_execution` / `execute` / `post_execution`：步骤的准备、开始、收尾阶段；任务开始运行时发 `execute`。
+  - `succeeded` / `failed`：成功或失败结束。
+  - `killed` / `timeout`：被终止或超时，与普通失败区分开。
+  - `retry`：本次失败，等待重试。
+  - `paused` / `resumed`：暂停与恢复。
+  - `skipped`：依赖触发条件不满足，被跳过。
+  - `waiting_approval` / `approved` / `rejected`：审批步骤已发出请求并等待、审批通过、审批拒绝。
+  - `error`：内部错误，例如状态写入失败。
+- `task` / `step`：事件对象，任务级事件的 `step` 为空。
+- `reason`：原因，如错误或步骤结果消息；`kind` 足以说明时省略。
+- `at`：事件发生时间，Unix 纳秒。
+- `seq`：事件序号，断线重连时用 `since` 续传。
+
+`system.watch` 每 3 秒采样一次系统指标，在下一次读取时返回变化后的快照。`system.update` 接受 1 至 150 之间的整数，缩容会等待即将退出的工作进程完成手头任务。调整仅在内存中生效，重启后重新使用 `pool_size` 配置。
+
+### HTTP 回调
+
+外部服务通过 `POST` 或 `PUT /api/v1/callback` 发送 JSON。`kind` 标识已注册的回调类型，`payload` 的格式由该类型决定。
+
+审批平台向步骤配置的 `callback.url` 发送 `kind: "approval"`，并在 `payload` 中带回发起请求时收到的 `id`、`task_name` 和 `step_name`。`status` 使用配置中的 `approved` 或 `rejected` 对应值。
+
+```json
+{
+  "kind": "approval",
+  "payload": {
+    "id": "0123456789abcdef0123456789abcdef",
+    "task_name": "example",
+    "step_name": "release",
+    "status": "approved"
+  }
+}
+```
+
+`204` 表示回调已转交。审批步骤会核对本次审批 ID 和状态。格式错误或未知 `kind` 返回 `400`，处理服务不可用时返回 `503`。
+
 ### 创建任务
 
-向 `POST /api/v1/task` 发送 JSON 或 YAML 格式的任务定义，并将 `Content-Type` 分别设为 `application/json` 或 `application/yaml`。任务创建后会进入队列。任务名由服务端生成；可选的 `workdir` 指定工作区内的相对目录，省略时默认使用任务名。可选的 `cleanup` 设为 `true` 时，任务结束后会删除该工作目录；默认 `false`，保留目录以便查看、下载产物或被后续任务复用。多个任务可以指定同一个 `workdir`，同时运行时需自行避免互相覆盖文件。
+通过 `task.create` 提交任务定义。`params.content` 携带原文，`params.format` 使用 `json` 或 `yaml`。任务创建后会进入队列。任务名由服务端生成；可选的 `workdir` 指定工作区内的相对目录，省略时默认使用任务名。可选的 `cleanup` 设为 `true` 时，任务结束后会删除该工作目录；默认 `false`，保留目录以便查看、下载产物或被后续任务复用。多个任务可以指定同一个 `workdir`，同时运行时需自行避免互相覆盖文件。
 
 每个步骤需要指定 `kind` 和 `content`。没有入边的步骤可以并行执行；要按顺序执行，请在每个后续步骤中显式声明前置步骤。
 
 `kind` 选择执行器：`xexec`、`mkdir`、`touch`、`container` 和 `approval`。`xexec` 在 `options.shell` 中指定工作节点已安装的解释器，默认使用 `sh`（Windows 下为 `cmd`）。`container` 在 `options.image` 中指定镜像，可在 `options.shell` 中指定容器内的解释器。
 
-```sh
-curl -X POST -H 'Content-Type: application/yaml' --data-binary @- \
-  'http://localhost:2376/api/v1/task' <<'YAML'
+```yaml
 # workdir: "example"  # 可选，相对于服务端工作区
 # cleanup: true       # 可选，任务结束后删除工作目录，默认 false（保留）
 timeout: 10m
@@ -139,7 +212,6 @@ step:
       edges:
         - step: check
     content: printf 'done\n'
-YAML
 ```
 
 #### 带标签的依赖、失败分支与汇合
@@ -202,85 +274,13 @@ step:
 
 脚本可通过 `XEXEC_SAVE_ENV_FILE` 回传环境变量。回传值会记录在当前步骤；脚本成功后，也会写入任务级环境。随后启动的步骤从数据库读取这些值，不限于直接下游；步骤自己配置的同名变量优先。若多个步骤写入同名任务变量，以最后写入的值为准；需要保证读取顺序时，请声明依赖。
 
-### 获取任务列表
+### 业务状态码
 
-```shell
-curl 'http://localhost:2376/api/v1/task'
-```
-
-### 获取任务详情
-
-```shell
-curl 'http://localhost:2376/api/v1/task/example'
-```
-
-### 查看任务工作目录
-
-```shell
-curl 'http://localhost:2376/api/v1/task/example/workspace'
-```
-
-### 查看系统状态与调整工作池
-
-`GET /api/v1/system` 返回当前生效的工作池大小、CPU 和内存指标，以及已挂载磁盘的使用情况。Web 控制台通过 `/api/v1/ws` 订阅 `system` 主题；服务端每 3 秒采样一次，有变化时推送。
-
-通过 `PUT` 调整工作池大小：
-
-```sh
-curl -i -X PUT http://127.0.0.1:2376/api/v1/system \
-  -H 'Content-Type: application/json' \
-  -d '{"size":8}'
-```
-
-请将地址替换为服务的监听地址。`size` 必须是 1 至 150 之间的整数。返回空响应体的 `202 Accepted` 表示调整已经完成；`503 Service Unavailable` 表示调整服务不可用，或已有一次调整正在进行。缩容时，会等待即将退出的工作进程完成手头任务。调整仅在内存中生效，重启后重新使用 `pool_size` 配置。请在网络或网关层限制此运维接口，仅允许受信任的调用方访问。
-
-### 控制任务
-
-将示例中的 `example` 替换为任务名：
-
-```shell
-# 强制终止任务
-curl -X PUT 'http://localhost:2376/api/v1/task/example?action=kill'
-
-# 暂停任务（仅待执行的任务可暂停）
-curl -X PUT 'http://localhost:2376/api/v1/task/example?action=pause'
-
-# 暂停任务 5 分钟
-curl -X PUT 'http://localhost:2376/api/v1/task/example?action=pause&duration=5m'
-
-# 恢复任务
-curl -X PUT 'http://localhost:2376/api/v1/task/example?action=resume'
-```
-
-### 获取步骤控制台输出
-
-```shell
-curl 'http://localhost:2376/api/v1/task/example/step/prepare/log'
-```
-
-### 控制步骤
-
-将示例中的 `example` 和 `prepare` 分别替换为任务名和步骤名：
-
-```shell
-# 强制终止步骤
-curl -X PUT 'http://localhost:2376/api/v1/task/example/step/prepare?action=kill'
-
-# 暂停步骤（仅待执行的步骤可暂停）
-curl -X PUT 'http://localhost:2376/api/v1/task/example/step/prepare?action=pause'
-
-# 暂停步骤 5 分钟
-curl -X PUT 'http://localhost:2376/api/v1/task/example/step/prepare?action=pause&duration=5m'
-
-# 恢复步骤
-curl -X PUT 'http://localhost:2376/api/v1/task/example/step/prepare?action=resume'
-```
-
-### 响应状态码
+任务、步骤和日志查询的数据包含以下业务状态。JSON-RPC 错误由响应的 `error` 字段单独传递。
 
 | `code` | 含义 |
 | --- | --- |
-| `0` | 成功 |
+| `1000` | 成功 |
 | `1001` | 执行中 |
 | `1002` | 失败 |
 | `1003` | 未找到 |
@@ -288,8 +288,72 @@ curl -X PUT 'http://localhost:2376/api/v1/task/example/step/prepare?action=resum
 | `1005` | 已暂停 |
 | `1006` | 已跳过 |
 
+## Go 客户端
+
+`client` 包覆盖服务端的全部接口，用 `client.New(baseURL, opts...)` 创建。
+
+```go
+c, err := client.New("http://localhost:2376", client.WithBearerToken(token))
+if err != nil {
+	return err
+}
+res, err := c.ListTasks(ctx, client.ListTasksOptions{})
+```
+
+| 功能 | 方法 |
+| --- | --- |
+| 任务 | `ListTasks`、`CreateTask`、`CreateTaskYAML`、`GetTask`、`ManageTask`、`DeleteTask`、`DumpTask` |
+| 步骤 | `ListSteps`、`GetStep`、`ManageStep`、`StepLog` |
+| 工作区 | `ListWorkspace`、`DownloadWorkspaceFile`、`DeleteWorkspace`；上传为 `UploadFile`、`CreateUpload`、`ResumeUpload`（tusd 断点续传） |
+| 服务 | `System`、`Version`、`Healthz`、`Heartbeat` |
+| 回调 | `Callback`（`/api/v1/callback`）、`ApprovalCallback`（`/api/v1/approval/callback`，上报审批结果） |
+| 终端 | `OpenShell`，以及 `ListSessions`、`DisconnectSession`、`ListReplays`、`OpenReplay`、`WatchSession` |
+| 任意 RPC | `Call(ctx, method, params, &out)` |
+
+`Client` 的任务、步骤、工作区（上传除外）和服务方法是 JSON-RPC 调用，每次各建一条 WebSocket，调用结束即关闭；上传、回调和终端管理走 HTTP。需要在同一连接上连续调用时，用 `DialStream` 得到 `Stream`。`Stream` 有同名的任务、步骤、工作区和服务方法（`Heartbeat` 对应 `Stream.Ping`），另有：
+
+- `WatchEvents(ctx, since)`：订阅事件，`since` 为 0 表示从当前开始；断线重连后从最后收到的序号继续。事件类型是 `api/iproto` 中的 `iproto.EventKind` 常量，如 `iproto.EventFailed`。
+- `WatchSystem(ctx)`：订阅工作池大小和主机指标。
+- `ResizePool(ctx, size)`：调整工作池大小，只在 `Stream` 上提供。
+
+`StepLog` 的 `offset` 参数与 `step.log` 相同：传上次读到的最后一行行号即可获取增量。服务端不推送任务、步骤和日志，需要时轮询 `GetTask`、`StepLog`，或用 `WatchEvents` 触发刷新。
+
+```go
+stream, err := c.DialStream(ctx)
+if err != nil {
+	return err
+}
+defer stream.Close()
+
+feed, err := stream.WatchEvents(ctx, 0)
+if err != nil {
+	return err
+}
+for update, err := range feed.All(ctx) {
+	if err != nil {
+		return err
+	}
+	if update.Data.Kind == iproto.EventFailed {
+		// 刷新 update.Data.Task 的状态
+	}
+}
+```
 
 ## WebShell 工作台
+
+终端使用独立的 WebSocket `GET /api/v1/terminal?cols=&rows=`，不经过 `/api/v1/ws`。二进制帧是 PTY 数据，首字节 `0x00` 表示 ZMODEM 流量；文本帧是 JSON 控制消息：客户端发送 `{"cols":…,"rows":…}` 调整尺寸、`{"zmodem":true}` 声明 ZMODEM 能力，服务端回复 `{"zmodemCancelDone":…}` 确认取消传输。
+
+连接建立后，服务端先发送一条 `{"banner":"本次会话正在录像，输入的命令会逐条记入审计"}`（未启用录像时为「本次会话未录像，输入的命令仍会逐条记入审计」），前端只在本地终端以暗色显示，不写入 PTY 和录像。
+
+会话管理与录像使用 HTTP 接口：
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/v1/terminal/sessions` | 在线会话列表 |
+| `DELETE /api/v1/terminal/sessions/{id}` | 强制断开，成功 204，不存在 404 |
+| `GET /api/v1/terminal/sessions/{id}/watch` | 只读观看，NDJSON 流（asciinema v2 事件，空行为保活） |
+| `GET /api/v1/terminal/replays?limit=&offset=` | 录像列表 `{items,total,hasMore}` |
+| `GET /api/v1/terminal/replays/{id}` | 录像内容，NDJSON |
 
 WebShell 使用单个工作区，最多支持 4 个独立终端分屏。点击分屏右上角的「×」只关闭该终端；其余分屏会自动补位并保持连接。每个分屏可单独复制、粘贴和传输文件。
 
@@ -297,6 +361,6 @@ WebShell 使用单个工作区，最多支持 4 个独立终端分屏。点击�
 
 `rz`（上传）和 `sz 文件名`（下载）由 Shell 中安装的 `lrzsz` 执行，协议经当前 WebShell 的 PTY 原样传输。请在 WebShell 的第一层 Shell 运行这两个命令。普通 `tmux` pane 不会把 ZMODEM 字节原样透传；从 Windows WebShell 进入 `wsl.exe` 也多了一层 ConPTY 转换。需要操作 WSL 内的文件时，建议在 WSL 内运行 Linux 版 TaskFlow，直接使用 Linux PTY。
 
-上传和下载均在转发 `ZFILE` 文件头和元数据之前调用 `FileOffered` 审计回调。回调拒绝或报错时，该文件的提议不会到达接收方，当前终端连接会断开。内置回调默认允许通过校验的文件提议；文件名和大小由发送方声明，不能代替文件系统权限检查。
+上传和下载均在转发 `ZFILE` 文件头和元数据之前调用 `FileOffered` 审计回调。回调拒绝或报错时，该文件的提议不会到达接收方，当前终端会话会结束。内置回调默认允许通过校验的文件提议；文件名和大小由发送方声明，不能代替文件系统权限检查。
 
 服务在 `info` 级别输出 `WebShell ZMODEM file audit` 结构化日志，记录会话、方向、协议声明的文件名和大小，以及逐文件结果。`acknowledged` 表示观察到接收方在发送方 `ZEOF` 后回复确认，不表示已核验磁盘路径或文件落盘，也不代表文件授权。审计不记录文件内容。

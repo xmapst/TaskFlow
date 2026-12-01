@@ -13,9 +13,8 @@ import (
 type Handler struct {
 	ReplayDir string
 
-	mu          sync.Mutex
-	sessions    map[string]*session
-	subscribers map[chan struct{}]struct{}
+	mu       sync.Mutex
+	sessions map[string]*session
 }
 
 func (h *Handler) addSession(s *session, remoteAddr string) string {
@@ -27,24 +26,20 @@ func (h *Handler) addSession(s *session, remoteAddr string) string {
 	s.id = uuid.NewV7().String()
 	s.info = iproto.WebShellSession{ID: s.id, Connected: time.Now().UTC(), RemoteAddr: remoteAddr}
 	h.sessions[s.id] = s
-	h.publishSessions()
 	return s.id
 }
 
-// removeSession publishes at most one removal, even if a forced disconnect
+// removeSession removes the session at most once, even if a forced disconnect
 // races with normal WebSocket cleanup.
 func (h *Handler) removeSession(id string) *session {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s := h.sessions[id]
-	if s != nil {
-		delete(h.sessions, id)
-		h.publishSessions()
-	}
+	delete(h.sessions, id)
 	return s
 }
 
-func (h *Handler) ListWebShellSessions() []iproto.WebShellSession {
+func (h *Handler) listWebShellSessions() []iproto.WebShellSession {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.sessionSnapshot()
@@ -60,7 +55,7 @@ func (h *Handler) sessionSnapshot() []iproto.WebShellSession {
 	return result
 }
 
-func (h *Handler) DisconnectWebShell(id string) bool {
+func (h *Handler) disconnectWebShell(id string) bool {
 	s := h.removeSession(id)
 	if s == nil {
 		return false

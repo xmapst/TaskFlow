@@ -170,7 +170,7 @@ export async function request<T>(url: string, options: RequestOptions = {}): Pro
 
   const code = payload?.code
   if (!isSuccessCode(code) && !acceptCodes.includes(code)) {
-    throw new ApiError(payload?.msg || '请求失败', { code, url: response.url || url, payload })
+    throw new ApiError(payload?.message || '请求失败', { code, url: response.url || url, payload })
   }
 
   return payload

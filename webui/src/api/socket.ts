@@ -1,39 +1,3 @@
-/**
- * 实时传输层：全站唯一的多路复用 WebSocket（/api/v1/ws）
- *
- * 一条常驻连接上既能订阅长期主题，也能发起一次性调用，靠 id 区分帧归属：
- *
- *   客户端 → 服务端（每帧一个 JSON）
- *     {"id","action":"subscribe","topic","params"}
- *     {"id","action":"unsubscribe"}
- *     {"id","action":"call","method","params"}
- *
- *   服务端 → 客户端
- *     {"id","topic","event":"update","code","message","data"}  订阅的新值
- *     {"id","topic","event":"done"}                            订阅到此为止
- *     {"id","topic","event":"error","message"}                 订阅或本次请求失败
- *     {"id","event":"result","data"}                           调用的返回值
- *
- * 主题：event / system / tasks / task / steps / step / step-log /
- *       terminal-sessions / terminal-watch / terminal-replay
- * 方法：task.create / task.manage / task.delete / task.dump / step.manage /
- *       system.update / terminal.disconnect / replay.list
- *
- * 唯一的例外是交互式 shell：它传的是原始 PTY 字节流，打开终端时单独连
- * /api/v1/terminal，关掉终端即断开。
- *
- * 若干设计要点：
- *  - 应用启动即建立并常驻：没有订阅也不主动断开，页面来回切换不重连；
- *  - 断线后指数退避、无上限重连，重连成功时把所有活跃订阅原样重发，调用方只
- *    感知 onOpen，不需要自己重新订阅；
- *  - 进行中的调用在断线时一律拒绝而不是重发 —— 创建任务这类调用不幂等，
- *    重发可能造成重复提交；
- *  - 服务端 30s 一次 Ping 保活，浏览器自动回 Pong，这里不用管心跳。
- *  - 浏览器看不到那些 Ping 帧，所以自己每 PING_EVERY 发一次应用层 ping；
- *    LIFELINE 内一帧都没收到就判定链路已死（半开的 TCP 连接不会触发
- *    close 事件），主动丢弃并重连。
- */
-
 import type { ResponseCode } from '@/types/api'
 import { WS } from '@/config/endpoints'
 
@@ -52,7 +16,25 @@ const LIFELINE = 45_000
 /** 心跳检查的粒度，比 PING_EVERY 细，保证探测及时 */
 const HEARTBEAT_EVERY = 5_000
 
-/** 服务端帧，字段与服务端 httpx.StreamFrame 一一对应 */
+interface RPCMessage {
+  jsonrpc: '2.0'
+  id?: string
+  method?: string
+  params?: unknown
+  result?: unknown
+  error?: { code: number; message: string }
+}
+
+type WatchRead =
+  | { data: unknown }
+  | { idle: true }
+  | { done: true }
+
+export class RPCError extends Error {
+  constructor(message: string, readonly code: number) { super(message) }
+}
+
+/** 订阅回调收到的业务数据。 */
 export interface StreamFrame<T = unknown> {
   id?: string
   topic?: string
@@ -69,7 +51,7 @@ export interface StreamHandlers<T = unknown> {
   onError?: (message: string) => void
   /** 订阅正常结束（如任务进入终态），此后不会再有帧 */
   onDone?: () => void
-  /** 订阅已生效：连接建立、重建后补发成功，或换参数重订成功 */
+  /** 服务端确认订阅成功 */
   onOpen?: () => void
   /** 连接断开，即将重连 */
   onClose?: () => void
@@ -78,7 +60,7 @@ export interface StreamHandlers<T = unknown> {
 export interface StreamSubscription {
   /** 取消订阅 */
   close: () => void
-  /** 以新参数重订阅：沿用同一 id，服务端替换旧会话，连接不中断 */
+  /** 通过同一连接取消当前订阅，再以新参数发起订阅 */
   update: (params?: unknown) => void
 }
 
@@ -88,7 +70,8 @@ interface Subscriber {
   params?: unknown
   handlers: StreamHandlers
   /** 当前这条连接上是否已发出 subscribe；断线后复位，重连时补发 */
-  sent: boolean
+  requestID?: string
+  watch?: { id: string }
 }
 
 interface PendingCall {
@@ -115,6 +98,32 @@ export class StreamClient {
   private readonly subscribers = new Map<string, Subscriber>()
   /** 等待 result 的调用 */
   private readonly calls = new Map<string, PendingCall>()
+  private readonly watchRequests = new Map<string, Subscriber>()
+  private readonly connects = new Set<() => void>()
+  private readonly disconnects = new Set<() => void>()
+  private readonly notifications = new Set<(method: string, params: unknown) => void>()
+
+  get bufferedAmount(): number { return this.socket?.bufferedAmount ?? 0 }
+
+  notify(method: string, params?: object): void {
+    this.send({ method, params })
+  }
+
+  onNotification(handler: (method: string, params: unknown) => void): () => void {
+    this.notifications.add(handler)
+    return () => { this.notifications.delete(handler) }
+  }
+
+  onConnect(handler: () => void): () => void {
+    this.connects.add(handler)
+    if (this.isOpen) handler()
+    return () => { this.connects.delete(handler) }
+  }
+
+  onDisconnect(handler: () => void): () => void {
+    this.disconnects.add(handler)
+    return () => { this.disconnects.delete(handler) }
+  }
 
   constructor(private readonly url: string) {
     // 网络恢复、或系统休眠唤醒后回到前台时，攒下的退避往往还要等十几秒；
@@ -133,21 +142,23 @@ export class StreamClient {
   /** 订阅一个主题；返回的句柄用于取消订阅或换参数重订 */
   subscribe(topic: string, params?: unknown, handlers: StreamHandlers = {}): StreamSubscription {
     const id = this.nextID('s')
-    this.subscribers.set(id, { id, topic, params, handlers, sent: false })
+    this.subscribers.set(id, { id, topic, params, handlers })
     this.ensure()
     this.flush()
 
     return {
       close: () => {
-        if (!this.subscribers.delete(id)) return
-        this.send({ id, action: 'unsubscribe' })
+        const sub = this.subscribers.get(id)
+        if (!sub) return
+        this.subscribers.delete(id)
+        this.unwatch(sub)
       },
       update: (next) => {
         const sub = this.subscribers.get(id)
         if (!sub) return
         sub.params = next
         // 交给 flush 发送：连接若已断开，重连时会带着新参数补发
-        sub.sent = false
+        this.unwatch(sub)
         this.flush()
       },
     }
@@ -197,21 +208,25 @@ export class StreamClient {
       return
     }
     this.socket = socket
+    this.lastSeenAt = Date.now()
 
     socket.onopen = (): void => {
+      if (this.socket !== socket) return
       this.retries = 0
       this.lastSeenAt = Date.now()
       this.lastPingAt = 0
       this.startHeartbeat()
       this.flush()
+      for (const handler of this.connects) handler()
     }
 
     socket.onmessage = (event: MessageEvent<unknown>): void => {
+      if (this.socket !== socket) return
       this.lastSeenAt = Date.now()
       if (typeof event.data !== 'string') return
-      let frame: StreamFrame
+      let frame: RPCMessage
       try {
-        frame = JSON.parse(event.data) as StreamFrame
+        frame = JSON.parse(event.data) as RPCMessage
       } catch {
         // 服务端只发 JSON，解析失败说明帧有问题，丢弃
         return
@@ -267,7 +282,7 @@ export class StreamClient {
     }
     if (now - this.lastPingAt < PING_EVERY) return
     this.lastPingAt = now
-    this.send({ id: this.nextID('p'), action: 'ping' })
+    this.send({ id: this.nextID('p'), method: 'rpc.ping' })
   }
 
   /**
@@ -294,61 +309,93 @@ export class StreamClient {
   private flush(): void {
     if (!this.isOpen) return
     for (const sub of this.subscribers.values()) {
-      if (sub.sent) continue
-      sub.sent = true
-      this.send({ id: sub.id, action: 'subscribe', topic: sub.topic, params: sub.params })
-      sub.handlers.onOpen?.()
+      if (sub.requestID || sub.watch) continue
+      const id = this.nextID('w')
+      sub.requestID = id
+      this.watchRequests.set(id, sub)
+      this.send({ id, method: sub.topic, params: sub.params })
     }
     for (const [id, call] of this.calls) {
       if (call.sent) continue
       call.sent = true
-      this.send({ id, action: 'call', method: call.method, params: call.params })
+      this.send({ id, method: call.method, params: call.params })
     }
   }
 
-  private send(payload: unknown): void {
+  private send(payload: { id?: string; method: string; params?: unknown }): void {
     if (!this.isOpen || !this.socket) return
-    this.socket.send(JSON.stringify(payload))
+    this.socket.send(JSON.stringify({ jsonrpc: '2.0', ...payload }))
   }
 
   private get isOpen(): boolean {
     return this.socket?.readyState === WebSocket.OPEN
   }
 
-  private receive(frame: StreamFrame): void {
-    const id = frame.id ?? ''
-    switch (frame.event) {
-      case 'result': {
-        const call = this.calls.get(id)
-        if (!call) return
-        this.settle(id, call)
-        call.resolve(frame.data)
+  private unwatch(sub: Subscriber): void {
+    delete sub.requestID
+    const watch = sub.watch
+    delete sub.watch
+    if (watch) this.notify('rpc.unsubscribe', { subscription: watch.id })
+  }
+
+  private receive(frame: RPCMessage): void {
+    if (frame?.jsonrpc !== '2.0') return
+    if (frame.id === undefined && typeof frame.method === 'string') {
+      for (const handler of this.notifications) handler(frame.method, frame.params)
+      return
+    }
+    if (typeof frame.id !== 'string') return
+    const sub = this.watchRequests.get(frame.id)
+    if (sub) {
+      this.watchRequests.delete(frame.id)
+      const subscription = (frame.result as { subscription?: string } | undefined)?.subscription
+      if (sub.requestID !== frame.id) {
+        if (subscription) this.notify('rpc.unsubscribe', { subscription })
         return
       }
-      case 'error': {
-        const call = this.calls.get(id)
-        if (call) {
-          this.settle(id, call)
-          call.reject(new Error(frame.message || '请求失败'))
+      delete sub.requestID
+      if (frame.error || !subscription) {
+        this.subscribers.delete(sub.id)
+        sub.handlers.onError?.(frame.error?.message || '订阅失败')
+        return
+      }
+      const watch = { id: subscription }
+      sub.watch = watch
+      sub.handlers.onOpen?.()
+      void this.pullWatch(sub, watch)
+      return
+    }
+    const call = this.calls.get(frame.id)
+    if (!call) return
+    this.settle(frame.id, call)
+    if (frame.error) call.reject(new RPCError(frame.error.message, frame.error.code))
+    else call.resolve(frame.result)
+  }
+
+  private async pullWatch(sub: Subscriber, watch: { id: string }): Promise<void> {
+    try {
+      while (sub.watch === watch) {
+        const result = await this.call<WatchRead>('rpc.next', { subscription: watch.id })
+        if (sub.watch !== watch) return
+        if ('idle' in result) continue
+        if ('done' in result) {
+          delete sub.watch
+          this.subscribers.delete(sub.id)
+          sub.handlers.onDone?.()
           return
         }
-        const sub = this.subscribers.get(id)
-        if (!sub) return
-        // 订阅失败后服务端不会再发 done，这里直接收尾
-        this.subscribers.delete(id)
-        sub.handlers.onError?.(frame.message || '订阅失败')
-        return
+        // system.watch 的帧自带 code/message；其余订阅（如事件）只有 data
+        const value = sub.topic === 'system.watch'
+          ? result.data as StreamFrame
+          : { data: result.data }
+        sub.handlers.onUpdate?.({ ...value, event: 'update' })
       }
-      case 'done': {
-        const sub = this.subscribers.get(id)
-        if (!sub) return
-        this.subscribers.delete(id)
-        sub.handlers.onDone?.()
-        return
-      }
-      default: {
-        this.subscribers.get(id)?.handlers.onUpdate?.(frame)
-      }
+    } catch (error) {
+      // 断线、换参或取消后，旧请求的结果不会传给当前订阅。
+      if (sub.watch !== watch) return
+      this.subscribers.delete(sub.id)
+      this.unwatch(sub)
+      sub.handlers.onError?.(error instanceof Error ? error.message : '订阅中断')
     }
   }
 
@@ -363,10 +410,13 @@ export class StreamClient {
       this.settle(id, call)
       call.reject(new Error('实时连接中断，请重试'))
     }
+    this.watchRequests.clear()
     for (const sub of this.subscribers.values()) {
-      sub.sent = false
+      delete sub.requestID
+      delete sub.watch
       sub.handlers.onClose?.()
     }
+    for (const handler of this.disconnects) handler()
     this.scheduleRetry()
   }
 
@@ -385,12 +435,7 @@ export class StreamClient {
 
 let shared: StreamClient | null = null
 
-/**
- * 全站唯一的实时连接：编排数据、事件流、终端管理面都在这一条上。
- *
- * 由 main.tsx 在启动时 open() 一次建立，之后常驻；页面进出只增删订阅，
- * 不复用、不重建连接。交互式 shell 是另一条独立的按需连接（见 WS.terminal）。
- */
+/** 编排、事件和终端共用一条 JSON-RPC 连接。 */
 export function stream(): StreamClient {
   shared ??= new StreamClient(WS.stream())
   return shared

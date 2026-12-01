@@ -4,16 +4,15 @@ import { IconFullscreen, IconFullscreenExit } from '@arco-design/web-react/icon'
 import { Terminal } from '@xterm/xterm'
 import { EmptyHint, LiveBadge, LoadingBlock, MetaItem, MetaList, Page } from '@/components/common/Layout'
 import { ListCard, ListGrid, ListTable, ListToolbar, ListViewSwitch, useListView } from '@/components/common/ListView'
-import { stream } from '@/api/socket'
+import { startPoll } from '@/api/poll'
+import { disconnectSession, listSessions, TerminalHttpError, watchSession, type WebShellSession as Session } from '@/api/terminal'
 import { fitTerminalViewport } from '@/utils/terminalViewport'
 import '@xterm/xterm/css/xterm.css'
 import '../components/common/TermModal.scss'
 import './WebShellSessions.scss'
 
-interface Session { id: string; connectedAt: string; remoteAddr?: string }
-
-/** 服务端推来的整份列表 */
-interface SessionFrame { sessions?: Session[] }
+/** 会话列表轮询间隔 */
+const POLL_INTERVAL = 2_000
 
 function LiveTerminal({ session }: { session: Session }) {
   const viewport = useRef<HTMLDivElement>(null)
@@ -34,36 +33,43 @@ function LiveTerminal({ session }: { session: Session }) {
     const write = (text: string) => {
       pending = pending.then(() => new Promise<void>((resolve) => term.write(text, () => resolve())))
     }
-    // 首帧是录像头；之后每帧是一行 asciinema v2 事件
+    // NDJSON 流：首个非空行是录像头，之后每行一个 asciinema v2 事件；空行是保活
+    const controller = new AbortController()
     let started = false
-    const subscription = stream().subscribe('terminal-watch', { id: session.id }, {
-      onUpdate: (frame) => {
-        const event = frame.data
-        if (!started) {
-          const header = event as { version?: unknown; width?: unknown; height?: unknown } | null
-          if (header?.version !== 2) {
-            subscription.close()
-            setMessage('会话数据格式无效。')
-            return
-          }
-          resize(header.width, header.height)
-          started = true
-          setMessage('实时观看 · 只读')
+    const onLine = (line: string) => {
+      if (!line.trim()) return
+      let event: unknown
+      try { event = JSON.parse(line) } catch { controller.abort(); setMessage('会话数据格式无效。'); return }
+      if (!started) {
+        const header = event as { version?: unknown; width?: unknown; height?: unknown } | null
+        if (header?.version !== 2) {
+          controller.abort()
+          setMessage('会话数据格式无效。')
           return
         }
-        if (!Array.isArray(event) || typeof event[2] !== 'string') return
-        if (event[1] === 'r') {
-          const size = /^(\d{1,4})x(\d{1,4})$/.exec(event[2])
-          if (size) resize(Number(size[1]), Number(size[2]))
-        } else if (event[1] === 'o') {
-          write(event[2])
-        }
+        resize(header.width, header.height)
+        started = true
+        setMessage('实时观看 · 只读')
+        return
+      }
+      if (!Array.isArray(event) || typeof event[2] !== 'string') return
+      if (event[1] === 'r') {
+        const size = /^(\d{1,4})x(\d{1,4})$/.exec(event[2])
+        if (size) resize(Number(size[1]), Number(size[2]))
+      } else if (event[1] === 'o') {
+        write(event[2])
+      }
+    }
+    watchSession(session.id, onLine, controller.signal).then(
+      () => setMessage('观看连接已结束。'),
+      (reason: unknown) => {
+        if (controller.signal.aborted) return
+        if (reason instanceof TerminalHttpError && reason.status === 404) setMessage('会话已结束或不存在。')
+        else if (reason instanceof TerminalHttpError && reason.status === 503) setMessage('会话已结束或观看人数已满。')
+        else setMessage(reason instanceof Error ? reason.message : '观看连接中断。')
       },
-      onDone: () => setMessage('观看连接已结束。'),
-      onError: (reason) => setMessage(reason === 'session not found' ? '会话已结束或不存在。' : reason),
-      onClose: () => setMessage('观看连接中断，正在重连…'),
-    })
-    return () => { subscription.close(); stopFitting(); term.dispose() }
+    )
+    return () => { controller.abort(); stopFitting(); term.dispose() }
   }, [session.id])
   return <>
     <div ref={viewport} className="live-terminal__viewport" aria-label="实时终端"><div ref={host} className="live-terminal__screen" /></div>
@@ -82,17 +88,25 @@ export function WebShellSessionsPage() {
   const [disconnecting, setDisconnecting] = useState(false)
   const [actionError, setActionError] = useState('')
   useEffect(() => {
-    const subscription = stream().subscribe('terminal-sessions', undefined, {
-      // 首帧即当前全量列表，之后每次增删都推一份新的全量列表
-      onUpdate: (frame) => {
-        setRows((frame.data as SessionFrame | undefined)?.sessions ?? [])
+    // 后端不推送会话变化：定时取整份列表。首次失败判定为已断开，
+    // 之后偶发失败只提示列表可能过期，恢复后自动回到 live。
+    const controller = new AbortController()
+    let loaded = false
+    const stop = startPoll(async () => {
+      try {
+        const list = await listSessions(controller.signal)
+        if (controller.signal.aborted) return true
+        loaded = true
+        setRows(Array.isArray(list) ? list : [])
         setConnection('live')
-      },
-      // 连接掉了客户端会自己重连，重连后的首帧会把列表重新对齐
-      onClose: () => setConnection('reconnecting'),
-      onError: () => setConnection('closed'),
-    })
-    return () => subscription.close()
+      } catch {
+        if (controller.signal.aborted) return true
+        setConnection(loaded ? 'reconnecting' : 'closed')
+        if (!loaded) return true
+      }
+      return false
+    }, POLL_INTERVAL)
+    return () => { controller.abort(); stop() }
   }, [refresh])
   const connectedTime = (row: Session) => new Date(row.connectedAt).toLocaleString()
   const actions = (row: Session) => <Space wrap>
@@ -105,7 +119,7 @@ export function WebShellSessionsPage() {
       <ListViewSwitch value={view} onChange={switchView} />
     </>} />}>
       <div className="webshell-sessions">
-        {connection === 'reconnecting' && <Alert type="warning" content="列表连接中断，正在重连；当前列表可能不是最新。" />}
+        {connection === 'reconnecting' && <Alert type="warning" content="列表刷新失败，正在重试；当前列表可能不是最新。" />}
         {connection === 'closed' && <Alert type="error" content="无法连接在线会话列表。" action={<Button size="small" onClick={() => { setConnection('connecting'); setRefresh((value) => value + 1) }}>重试</Button>} />}
         {actionError && <Alert type="error" content={actionError} />}
         {connection === 'connecting' ? <LoadingBlock tip="加载在线会话" /> : rows.length === 0 ?
@@ -139,10 +153,10 @@ export function WebShellSessionsPage() {
         const id = disconnect.id
         setDisconnecting(true)
         try {
-          await stream().call<void>('terminal.disconnect', { id })
+          await disconnectSession(id)
+          setRows((current) => current.filter((row) => row.id !== id))
         } catch (err) {
-          const message = (err as Error).message
-          setActionError(message === 'session not found' ? '会话已结束或不存在。' : message)
+          setActionError(err instanceof TerminalHttpError && err.status === 404 ? '会话已结束或不存在。' : (err as Error).message)
         }
         finally { setDisconnecting(false); setDisconnect(null) }
       }}>此操作将终止该 WebShell 连接。确认继续？</Modal>

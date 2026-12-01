@@ -80,6 +80,72 @@
                 }
             }
         },
+        "/api/v1/callback": {
+            "put": {
+                "description": "根据 kind 分发 payload。审批回调使用 kind=approval。",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "回调"
+                ],
+                "summary": "接收通用回调",
+                "parameters": [
+                    {
+                        "description": "通用回调",
+                        "name": "callback",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/iproto.Callback"
+                        }
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "无响应体"
+                    },
+                    "400": {
+                        "description": "回调格式错误"
+                    },
+                    "503": {
+                        "description": "回调服务不可用"
+                    }
+                }
+            },
+            "post": {
+                "description": "根据 kind 分发 payload。审批回调使用 kind=approval。",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "回调"
+                ],
+                "summary": "接收通用回调",
+                "parameters": [
+                    {
+                        "description": "通用回调",
+                        "name": "callback",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/iproto.Callback"
+                        }
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "无响应体"
+                    },
+                    "400": {
+                        "description": "回调格式错误"
+                    },
+                    "503": {
+                        "description": "回调服务不可用"
+                    }
+                }
+            }
+        },
         "/api/v1/files": {
             "post": {
                 "description": "创建 tus 1.0 上传并返回 Location。Upload-Metadata 必须包含 task_name，值为任务名称的 Base64 编码。指定 Upload-Length 或 Upload-Defer-Length: 1；携带首段数据时使用 application/offset+octet-stream。",
@@ -578,7 +644,7 @@
         },
         "/api/v1/system": {
             "get": {
-                "description": "返回已生效的工作池大小及 CPU、内存、磁盘指标。容量单位为字节，使用率为百分比，无法读取的指标为 null。实时指标订阅走 /api/v1/ws 的 system 主题。",
+                "description": "返回已生效的工作池大小及 CPU、内存、磁盘指标。容量单位为字节，使用率为百分比，无法读取的指标为 null。实时指标订阅走 /api/v1/ws 的 system.watch。",
                 "produces": [
                     "application/json",
                     "application/yaml"
@@ -605,7 +671,7 @@
         },
         "/api/v1/task": {
             "get": {
-                "description": "获取任务列表；实时列表订阅走 /api/v1/ws 的 tasks 主题",
+                "description": "获取任务列表；服务端不主动推送，需要实时状态时由客户端轮询",
                 "produces": [
                     "application/json",
                     "application/yaml"
@@ -682,7 +748,7 @@
         },
         "/api/v1/task/{task}": {
             "get": {
-                "description": "获取任务详情；实时订阅走 /api/v1/ws 的 task 主题",
+                "description": "获取任务详情；服务端不主动推送，需要实时状态时由客户端轮询",
                 "produces": [
                     "application/json",
                     "application/yaml"
@@ -817,7 +883,7 @@
         },
         "/api/v1/task/{task}/step": {
             "get": {
-                "description": "获取指定任务的步骤列表；实时列表订阅走 /api/v1/ws 的 steps 主题",
+                "description": "获取指定任务的步骤列表；服务端不主动推送，需要实时状态时由客户端轮询",
                 "produces": [
                     "application/json",
                     "application/yaml"
@@ -847,7 +913,7 @@
         },
         "/api/v1/task/{task}/step/{step}": {
             "get": {
-                "description": "获取步骤详情；实时订阅走 /api/v1/ws 的 step 主题",
+                "description": "获取步骤详情；服务端不主动推送，需要实时状态时由客户端轮询",
                 "produces": [
                     "application/json",
                     "application/yaml"
@@ -938,7 +1004,7 @@
         },
         "/api/v1/task/{task}/step/{step}/log": {
             "get": {
-                "description": "指定任务指定步骤的执行输出；实时候选订阅走 /api/v1/ws 的 step-log 主题",
+                "description": "指定任务指定步骤的执行输出。不带 offset 时返回完整快照；带 offset（已读到的最后一行行号，-1 表示从头开始）时只返回行号大于 offset 的日志，单次最多 500 行。客户端以返回的最后一行行号作为下一次的 offset 轮询；响应码为终态（成功/失败/跳过）且返回为空时表示日志已读完。服务端不主动推送。",
                 "produces": [
                     "application/json",
                     "application/yaml"
@@ -961,6 +1027,12 @@
                         "name": "step",
                         "in": "path",
                         "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "已读到的最后一行行号，-1 表示从头开始；省略时返回完整快照",
+                        "name": "offset",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -1056,7 +1128,7 @@
         },
         "/api/v1/terminal": {
             "get": {
-                "description": "通过 WebSocket 连接终端。可用查询参数 cols、rows（各 1 至 1000）指定初始尺寸，缺省或无效时为 80x24。普通二进制帧传输终端数据，客户端使用 JSON 文本帧（cols、rows）调整尺寸。服务端宣布 {\"zmodem\":true}，ZMODEM 帧会经过 PTY 交给 Shell 中的 rz/sz 程序；协议流由终端审计过滤器识别并从录像文本中剔除。",
+                "description": "通过 WebSocket 连接终端。可用查询参数 cols、rows（各 1 至 1000）指定初始尺寸，缺省或无效时为 80x24。普通二进制帧传输终端数据，客户端使用 JSON 文本帧（cols、rows）调整尺寸。服务端宣布 {\"zmodem\":true}，随后发送会话须知 {\"banner\":\"本次会话正在录像，输入的命令会逐条记入审计\"}（未启用录像时文案为“未录像”）；ZMODEM 帧会经过 PTY 交给 Shell 中的 rz/sz 程序；协议流由终端审计过滤器识别并从录像文本中剔除。",
                 "tags": [
                     "终端"
                 ],
@@ -1385,7 +1457,7 @@
         "api.Code": {
             "type": "integer",
             "enum": [
-                0,
+                1000,
                 1001,
                 1002,
                 1003,
@@ -1410,7 +1482,7 @@
                     "$ref": "#/definitions/api.Code"
                 },
                 "data": {},
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1427,7 +1499,7 @@
                 "data": {
                     "$ref": "#/definitions/iproto.SFileListRes"
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1444,7 +1516,7 @@
                 "data": {
                     "$ref": "#/definitions/iproto.SHealthyz"
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1464,7 +1536,7 @@
                         "$ref": "#/definitions/iproto.SStepLogRes"
                     }
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1481,7 +1553,7 @@
                 "data": {
                     "$ref": "#/definitions/iproto.SStepRes"
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1501,7 +1573,7 @@
                         "$ref": "#/definitions/iproto.SStepRes"
                     }
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1518,7 +1590,7 @@
                 "data": {
                     "$ref": "#/definitions/iproto.SSystemConfig"
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1535,7 +1607,7 @@
                 "data": {
                     "$ref": "#/definitions/iproto.STaskCreateRes"
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1552,7 +1624,7 @@
                 "data": {
                     "$ref": "#/definitions/iproto.STaskListDetailRes"
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1569,7 +1641,7 @@
                 "data": {
                     "$ref": "#/definitions/iproto.STaskRes"
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1586,7 +1658,7 @@
                 "data": {
                     "$ref": "#/definitions/iproto.SVersion"
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1603,7 +1675,7 @@
                 "data": {
                     "type": "string"
                 },
-                "msg": {
+                "message": {
                     "type": "string"
                 },
                 "timestamp": {
@@ -1627,6 +1699,9 @@
                     "type": "string"
                 }
             }
+        },
+        "iproto.Callback": {
+            "type": "object"
         },
         "iproto.Replay": {
             "type": "object",

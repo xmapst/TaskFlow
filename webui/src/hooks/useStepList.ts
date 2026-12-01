@@ -1,16 +1,17 @@
 /**
- * 步骤列表实时订阅
+ * 步骤列表轮询
  *
- * 走实时连接 /api/v1/ws 的 steps 主题：后端每 500ms 比对一次，变化才推。
- *
- * 任务进入 success / failed / skipped 终态后，服务端推完最后一帧就结束
- * 订阅（done）。这是「正常结束」，连接层不会重连，也不会残留服务端 goroutine。
+ * 后端不主动推送：每 500ms 调用一次 step.list，所属任务进入
+ * success / failed / skipped 终态后停止轮询。调用失败不会中断轮询。
  */
 
 import { useEffect, useState } from 'react'
 import type { StepRes } from '@/types/api'
-import { stream } from '@/api/socket'
+import { listSteps } from '@/api/step'
+import { isSettledCode, startPoll } from '@/api/poll'
 import { getStateOrder } from '@/constants/state'
+
+const POLL_INTERVAL = 500
 
 export interface StepListResult {
   steps: StepRes[]
@@ -20,8 +21,9 @@ export interface StepListResult {
   message: string
   loading: boolean
   error: string | null
+  /** 是否仍在轮询（任务未进入终态） */
   live: boolean
-  /** 服务端已推完（任务进入终态） */
+  /** 任务已进入终态，轮询已停止 */
   finished: boolean
 }
 
@@ -46,43 +48,41 @@ export function useStepList(taskName: string | null): StepListResult {
     }
 
     let disposed = false
-    // 订阅后服务端立刻推首帧快照，DAG 区域不必先走 HTTP
     setSteps([])
     setCode(null)
     setMessage('')
     setLoading(true)
     setError(null)
     setFinished(false)
+    setLive(true)
 
-    const subscription = stream().subscribe('steps', { task: taskName }, {
-      onOpen: () => {
-        if (!disposed) setLive(true)
-      },
-      onUpdate: (frame) => {
-        if (disposed) return
-        setSteps((frame.data as StepRes[] | undefined) ?? [])
-        setCode(frame.code ?? null)
-        setMessage(frame.message ?? '')
+    const stop = startPoll(async () => {
+      try {
+        const result = await listSteps(taskName)
+        if (disposed) return true
+        setSteps(result.data ?? [])
+        setCode(result.code)
+        setMessage(result.message ?? '')
         setLoading(false)
         setError(null)
-      },
-      onDone: () => {
-        if (disposed) return
-        setLive(false)
-        // 任务已进入终态，服务端推完即止
-        setFinished(true)
-      },
-      onError: (message) => {
-        if (!disposed) setError(message)
-      },
-      onClose: () => {
-        if (!disposed) setLive(false)
-      },
-    })
+        if (isSettledCode(result.code)) {
+          setLive(false)
+          setFinished(true)
+          return true
+        }
+        return false
+      } catch (reason) {
+        if (!disposed) {
+          setError(reason instanceof Error ? reason.message : '请求失败')
+          setLoading(false)
+        }
+        return false
+      }
+    }, POLL_INTERVAL)
 
     return () => {
       disposed = true
-      subscription.close()
+      stop()
       setLive(false)
     }
   }, [taskName])
@@ -94,7 +94,7 @@ export function useStepList(taskName: string | null): StepListResult {
  * 步骤排序。
  *
  * 后端 sortTasksByDepth 已按依赖深度做过拓扑排序，遍历 map 的顺序
- * 在 Go 里是随机的，因此同层步骤的相对次序每次推送都可能不同 ——
+ * 在 Go 里是随机的，因此同层步骤的相对次序每次轮询都可能不同 ——
  * 直接渲染会导致列表抖动。这里在保留后端拓扑序的基础上做稳定化：
  * 以后端给出的次序为主序，仅对相邻的同依赖层项按状态与名称稳定排序。
  */

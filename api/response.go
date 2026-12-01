@@ -88,19 +88,6 @@ func (msgs *Messages) UnmarshalYAML(unmarshal func(any) error) error {
 	return nil
 }
 
-// Code 响应状态码
-type Code int
-
-const (
-	CodeSuccess Code = 0
-	CodeRunning Code = iota + 1000
-	CodeFailed
-	CodeNoData
-	CodePending
-	CodePaused
-	CodeSkipped
-)
-
 // codeMessageMap 状态码对应的消息映射
 var codeMessageMap = map[Code]string{
 	CodeSuccess: "success",
@@ -115,7 +102,7 @@ var codeMessageMap = map[Code]string{
 // Response 是 API 响应的通用包络。
 type Response[T any] struct {
 	Code      Code     `json:"code" yaml:"code"`
-	Message   Messages `json:"msg" yaml:"message" swaggertype:"string"`
+	Message   Messages `json:"message" yaml:"message" swaggertype:"string"`
 	Timestamp int64    `json:"timestamp" yaml:"timestamp"`
 	Data      T        `json:"data" yaml:"data"`
 }
@@ -227,6 +214,19 @@ func NewResponse[T any]() IResponse[T] {
 		Message:   Messages{codeMessageMap[CodeSuccess]},
 		Timestamp: time.Now().UnixNano(),
 	}
+}
+
+// NewResult 构造查询类响应：code 是被查询对象的执行状态（运行中、失败、已暂停等），
+// err 非空时作为 msg。与 WithCode 不同，它不追加状态码的默认文案，
+// 因此 msg 只在有实际错误信息时才非空。
+func NewResult[T any](code Code, data T, err error) *Response[T] {
+	r := &Response[T]{Code: code, Data: data, Timestamp: time.Now().UnixNano()}
+	if err != nil {
+		if msg := strings.TrimSpace(err.Error()); msg != "" {
+			r.Message = Messages{msg}
+		}
+	}
+	return r
 }
 
 // WithCode 创建带状态码的响应

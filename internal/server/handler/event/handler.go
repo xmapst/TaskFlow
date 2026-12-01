@@ -2,35 +2,35 @@ package event
 
 import (
 	"context"
-	"encoding/json/jsontext"
 	"io"
 
 	"github.com/xmapst/taskflow/api"
-	"github.com/xmapst/taskflow/api/httpx"
-	workerevent "github.com/xmapst/taskflow/internal/worker/event"
+	"github.com/xmapst/taskflow/api/iproto"
+	"github.com/xmapst/taskflow/api/wsrpc"
+	"github.com/xmapst/taskflow/internal/event"
 )
 
 // Handler implements the worker event feed that the shared WebSocket exposes.
 type Handler struct{}
 
-// RegisterStream exposes the worker events as the "event" topic. Every frame
-// carries one sequence number and the raw event line it belongs to; subscribing
-// with {"since": n} first replays what was emitted after n, which is how a
-// reconnecting client catches up on the events of its outage.
-func (h *Handler) RegisterStream(reg *httpx.StreamRegistry) {
-	reg.Topic(api.TopicEvent, func(params jsontext.Value) (httpx.StreamSession, error) {
+func (h *Handler) RegisterRPC(router *wsrpc.Router) error {
+	return router.Stream(api.RPCTopicEvent, func(ctx *wsrpc.Context) (wsrpc.Stream, error) {
 		var request struct {
 			Since uint64 `json:"since"`
 		}
-		if err := httpx.DecodeStreamParams(params, &request); err != nil {
+		if err := ctx.Bind(&request); err != nil {
 			return nil, err
 		}
-		replay, err := workerevent.SubscribeSince(request.Since)
-		if err != nil {
-			return nil, err
-		}
-		return &session{backlog: replay.Backlog, stream: replay.Stream, id: replay.ID}, nil
+		return h.subscribe(request.Since)
 	})
+}
+
+func (h *Handler) subscribe(since uint64) (*session, error) {
+	replay, err := event.SubscribeSince(since)
+	if err != nil {
+		return nil, err
+	}
+	return &session{backlog: replay.Backlog, stream: replay.Stream, id: replay.ID}, nil
 }
 
 // Event is one entry of the feed.
@@ -38,39 +38,55 @@ type Event struct {
 	// Seq is the position in the stream; a jump means events were dropped or
 	// aged out of the replay window.
 	Seq uint64 `json:"seq"`
-	// Text is the event line, e.g. "<task> <step> Execute".
-	Text string `json:"text"`
+	// Kind says what happened, e.g. "execute", "succeeded", "failed".
+	Kind iproto.EventKind `json:"kind"`
+	// Task is the task the event is about.
+	Task string `json:"task"`
+	// Step is the step the event is about; empty for task-level events.
+	Step string `json:"step,omitempty"`
+	// Reason explains why: an error or result message. Empty when the kind
+	// speaks for itself.
+	Reason string `json:"reason,omitempty"`
+	// At is the emission time in Unix nanoseconds.
+	At int64 `json:"at"`
+}
+
+func frame(e event.Sequenced[event.Notice]) Event {
+	return Event{
+		Seq:    e.Seq,
+		Kind:   e.Value.Kind,
+		Task:   e.Value.Subject.Task,
+		Step:   e.Value.Subject.Step,
+		Reason: e.Value.Reason,
+		At:     e.Value.At,
+	}
 }
 
 type session struct {
 	// backlog holds the retained events that predate the subscription; it is
 	// drained into frames before the live stream is read.
-	backlog []workerevent.Sequenced[string]
-	stream  workerevent.Stream[workerevent.Sequenced[string]]
+	backlog []event.Sequenced[event.Notice]
+	stream  event.Stream[event.Sequenced[event.Notice]]
 	id      int64
 }
 
-func (s *session) Next(ctx context.Context) (api.StreamFrame, error) {
+func (s *session) Next(ctx context.Context) (any, error) {
 	if len(s.backlog) > 0 {
-		event := s.backlog[0]
+		e := s.backlog[0]
 		s.backlog = s.backlog[1:]
-		return frame(event), nil
+		return frame(e), nil
 	}
 	select {
 	case <-ctx.Done():
-		return api.StreamFrame{}, io.EOF
-	case event, ok := <-s.stream:
+		return nil, ctx.Err()
+	case e, ok := <-s.stream:
 		if !ok {
-			return api.StreamFrame{}, io.EOF
+			return nil, io.EOF
 		}
-		return frame(event), nil
+		return frame(e), nil
 	}
 }
 
 func (s *session) Close() {
-	workerevent.Unsubscribe(s.id)
-}
-
-func frame(event workerevent.Sequenced[string]) api.StreamFrame {
-	return api.StreamFrame{Data: Event{Seq: event.Seq, Text: event.Value}}
+	event.Unsubscribe(s.id)
 }

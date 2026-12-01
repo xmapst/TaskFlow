@@ -1,14 +1,12 @@
 package models
 
-import (
-	"math"
+import "math"
 
-	"gorm.io/gorm"
-)
-
-func Paginate(db *gorm.DB, page, pageSize int64) *gorm.DB {
+// PageBounds converts a 1-based page and a page size into LIMIT and OFFSET
+// values. all is true when page is -1, meaning no pagination.
+func PageBounds(page, pageSize int64) (limit, offset int64, all bool) {
 	if page == -1 {
-		return db
+		return 0, 0, true
 	}
 	if page < 1 {
 		page = 1
@@ -20,10 +18,9 @@ func Paginate(db *gorm.DB, page, pageSize int64) *gorm.DB {
 		pageSize = 10
 	}
 	// Saturate rather than allowing a huge page to wrap into the first page.
-	maxOffset := int64(math.MaxInt)
-	offset := maxOffset
-	if page-1 <= maxOffset/pageSize {
+	offset = math.MaxInt64
+	if page-1 <= math.MaxInt64/pageSize {
 		offset = (page - 1) * pageSize
 	}
-	return db.Offset(int(offset)).Limit(int(pageSize))
+	return pageSize, offset, false
 }

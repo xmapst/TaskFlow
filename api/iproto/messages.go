@@ -2,8 +2,10 @@ package iproto
 
 import (
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"strings"
 	"uuid"
 )
 
@@ -31,8 +33,9 @@ type ApprovalRequest struct {
 
 // ApprovalCreate is the body sent to the external approval platform. Besides
 // the invocation identity it tells the platform where and how to report the
-// decision: POST/PUT Callback.URL with an ApprovalDecision carrying the same
-// identity and one of the two statuses.
+// decision: POST/PUT Callback.URL with a Callback of kind CallbackKindApproval.
+// Its payload is an ApprovalDecision with the same identity and one of the
+// configured statuses.
 type ApprovalCreate struct {
 	ApprovalRequest
 	Callback ApprovalCallbackConfig `json:"callback"`
@@ -41,6 +44,31 @@ type ApprovalCreate struct {
 type ApprovalDecision struct {
 	ApprovalRequest
 	Status string `json:"status"`
+}
+
+// Callback is the common wire envelope for HTTP callbacks. Payload is kept as
+// raw JSON so each callback type can define and validate its own schema.
+type Callback struct {
+	Kind    string         `json:"kind"`
+	Payload jsontext.Value `json:"payload"`
+}
+
+const CallbackKindApproval = "approval"
+
+// DecodeCallback validates the common callback envelope. Type-specific
+// validation is performed by the registered callback handler.
+func DecodeCallback(data []byte) (Callback, error) {
+	var callback Callback
+	if err := json.Unmarshal(data, &callback, json.RejectUnknownMembers(true)); err != nil {
+		return callback, err
+	}
+	if strings.TrimSpace(callback.Kind) == "" {
+		return callback, errors.New("callback requires kind")
+	}
+	if len(callback.Payload) == 0 || callback.Payload.Kind() == jsontext.KindNull {
+		return callback, errors.New("callback requires a non-null payload")
+	}
+	return callback, nil
 }
 
 func DecodeApproval(data []byte) (ApprovalDecision, error) {

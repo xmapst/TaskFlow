@@ -15,8 +15,11 @@ import (
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/httpx"
 	"github.com/xmapst/taskflow/api/iproto"
+	"github.com/xmapst/taskflow/api/wsrpc"
 	"github.com/xmapst/taskflow/internal/storage"
 )
+
+const fileChunkSize = 256 << 10
 
 // Handler implements workspace endpoints.
 type Handler struct {
@@ -38,44 +41,14 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(errors.New("task does not exist")))
 		return
 	}
-	queries := r.URL.Query()["path"]
-	if len(queries) == 0 {
-		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(errors.New("workspace path is required")))
-		return
-	}
-	// 先整体校验再动手：路径不合法时一个都不删，避免批量请求出现删一半的局面
-	paths := make([]string, len(queries))
-	for i, query := range queries {
-		path, err := h.cleanWorkspacePath(query)
-		if err != nil {
-			httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(err))
-			return
-		}
-		if path == "." {
-			// 空路径意味着删除整个工作区，这个动作只允许显式发起，不跟随批量请求
-			httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(errors.New("workspace path is required")))
-			return
-		}
-		paths[i] = path
-	}
-	root, err := h.openWorkspace(r.Context(), task)
+	paths, err := h.deletePaths(r.URL.Query()["path"])
 	if err != nil {
 		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(err))
 		return
 	}
-	defer root.Close()
-
-	// 逐项删除并收集失败项：一项删不掉不应让其余选中项留在原地
-	var failures []string
-	for _, path := range paths {
-		if err := root.RemoveAll(path); err != nil {
-			slog.ErrorContext(r.Context(), "remove workspace path",
-				slog.String("task", task), slog.String("path", path), slog.Any("error", err))
-			failures = append(failures, fmt.Sprintf("%s: %v", path, err))
-		}
-	}
-	if len(failures) > 0 {
-		httpx.Send(w, r, api.WithCode[any](api.CodeFailed).WithError(errors.New(strings.Join(failures, "; "))))
+	code, err := h.removePaths(r.Context(), task, paths)
+	if err != nil {
+		httpx.Send(w, r, api.WithCode[any](code).WithError(err))
 		return
 	}
 	httpx.Send(w, r, api.WithCode[any](api.CodeSuccess))
@@ -110,41 +83,207 @@ func (h *Handler) GetWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	file, err := root.Open(path)
 	if err != nil {
-		slog.Error(
-			"operation failed",
-			slog.Any("error", err),
-		)
+		slog.Error("operation failed", slog.Any("error", err))
 		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(err))
 		return
 	}
 	defer file.Close()
 	fileInfo, err := file.Stat()
 	if err != nil {
-		slog.Error(
-			"operation failed",
-			slog.Any("error", err),
-		)
+		slog.Error("operation failed", slog.Any("error", err))
 		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(err))
 		return
 	}
 	if !fileInfo.IsDir() {
-		ctype := mime.TypeByExtension(filepath.Ext(fileInfo.Name()))
-		if ctype == "" {
-			ctype = "application/octet-stream"
-		}
-		w.Header().Set("Content-Type", ctype)
+		w.Header().Set("Content-Type", h.contentType(fileInfo.Name()))
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", fileInfo.Name()))
 		_, _ = io.Copy(w, file)
 		return
 	}
-	entries, err := file.ReadDir(-1)
+	infos, err := h.listDirectory(root, path, file)
 	if err != nil {
-		slog.Error(
-			"operation failed",
-			slog.Any("error", err),
-		)
+		slog.Error("operation failed", slog.Any("error", err))
 		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(err))
 		return
+	}
+	httpx.Send(w, r, api.WithData(infos))
+}
+
+func (h *Handler) RegisterRPC(router *wsrpc.Router) error {
+	if err := router.Handle(api.RPCMethodWorkspaceGet, h.rpcGet); err != nil {
+		return err
+	}
+	return router.Handle(api.RPCMethodWorkspaceDelete, h.rpcDelete)
+}
+
+func (h *Handler) rpcTarget(ctx *wsrpc.Context) (iproto.WorkspaceTarget, error) {
+	var target iproto.WorkspaceTarget
+	if err := ctx.Bind(&target); err != nil {
+		return target, err
+	}
+	if target.Task == "" {
+		return target, wsrpc.InvalidParamsError(errors.New("task is required"))
+	}
+	if target.Offset < 0 {
+		return target, wsrpc.InvalidParamsError(errors.New("offset must be nonnegative"))
+	}
+	path, err := h.cleanWorkspacePath(target.Path)
+	if err != nil {
+		return target, wsrpc.InvalidParamsError(err)
+	}
+	target.Path = path
+	return target, nil
+}
+
+func (h *Handler) rpcGet(ctx *wsrpc.Context) (any, error) {
+	target, err := h.rpcTarget(ctx)
+	if err != nil {
+		return nil, err
+	}
+	root, err := h.openWorkspace(ctx, target.Task)
+	if err != nil {
+		return nil, h.workspaceError(err)
+	}
+	defer root.Close()
+	info, err := root.Stat(target.Path)
+	if err != nil {
+		return nil, h.workspaceError(err)
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return nil, wsrpc.InvalidParamsError(errors.New("workspace path must select a directory or regular file"))
+	}
+	file, err := root.Open(target.Path)
+	if err != nil {
+		return nil, h.workspaceError(err)
+	}
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil {
+		return nil, h.workspaceError(err)
+	}
+	if !info.IsDir() {
+		return h.readFileChunk(file, info, target.Offset)
+	}
+	if target.Offset != 0 {
+		return nil, wsrpc.InvalidParamsError(errors.New("offset applies only to files"))
+	}
+	list, err := h.listDirectory(root, target.Path, file)
+	if err != nil {
+		return nil, h.workspaceError(err)
+	}
+	return &iproto.WorkspaceDirectory{Kind: "directory", SFileListRes: *list}, nil
+}
+
+func (h *Handler) readFileChunk(file *os.File, info os.FileInfo, offset int64) (*iproto.WorkspaceFile, error) {
+	if !info.Mode().IsRegular() {
+		return nil, wsrpc.InvalidParamsError(errors.New("workspace path must select a regular file"))
+	}
+	size := info.Size()
+	if offset > size {
+		return nil, wsrpc.InvalidParamsError(errors.New("offset exceeds file size"))
+	}
+	data := make([]byte, min(size-offset, fileChunkSize))
+	n, err := file.ReadAt(data, offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, h.workspaceError(err)
+	}
+	next := offset + int64(n)
+	return &iproto.WorkspaceFile{
+		Kind:        "file",
+		Name:        info.Name(),
+		ContentType: h.contentType(info.Name()),
+		Size:        size,
+		Offset:      next,
+		EOF:         next == size || errors.Is(err, io.EOF),
+		Data:        data[:n],
+	}, nil
+}
+
+func (h *Handler) rpcDelete(ctx *wsrpc.Context) (any, error) {
+	var request struct {
+		Task  string   `json:"task"`
+		Paths []string `json:"paths"`
+	}
+	if err := ctx.Bind(&request); err != nil {
+		return nil, err
+	}
+	if request.Task == "" {
+		return nil, wsrpc.InvalidParamsError(errors.New("task is required"))
+	}
+	paths, err := h.deletePaths(request.Paths)
+	if err != nil {
+		return nil, wsrpc.InvalidParamsError(err)
+	}
+	code, err := h.removePaths(ctx, request.Task, paths)
+	if err != nil {
+		if code == api.CodeNoData {
+			return nil, h.workspaceError(err)
+		}
+		return nil, &wsrpc.CodeError{Code: wsrpc.ServerErrorMax, Msg: err.Error(), Data: code}
+	}
+	return nil, nil
+}
+
+func (h *Handler) workspaceError(err error) error {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, storage.ErrTaskNotFound) {
+		return &wsrpc.CodeError{Code: -32004, Msg: err.Error(), Data: api.CodeNoData}
+	}
+	return &wsrpc.CodeError{Code: wsrpc.ServerErrorMax, Msg: err.Error(), Data: api.CodeFailed}
+}
+
+func (h *Handler) deletePaths(queries []string) ([]string, error) {
+	if len(queries) == 0 {
+		return nil, errors.New("workspace path is required")
+	}
+	// 先整体校验再动手：路径不合法时一个都不删，避免批量请求出现删一半的局面
+	paths := make([]string, len(queries))
+	for i, query := range queries {
+		path, err := h.cleanWorkspacePath(query)
+		if err != nil {
+			return nil, err
+		}
+		if path == "." {
+			// 空路径意味着删除整个工作区，这个动作只允许显式发起，不跟随批量请求
+			return nil, errors.New("workspace path is required")
+		}
+		paths[i] = path
+	}
+	return paths, nil
+}
+
+func (h *Handler) removePaths(ctx context.Context, task string, paths []string) (api.Code, error) {
+	root, err := h.openWorkspace(ctx, task)
+	if err != nil {
+		return api.CodeNoData, err
+	}
+	defer root.Close()
+
+	// 逐项删除并收集失败项：一项删不掉不应让其余选中项留在原地
+	var failures []string
+	for _, path := range paths {
+		if err := root.RemoveAll(path); err != nil {
+			slog.ErrorContext(ctx, "remove workspace path",
+				slog.String("task", task), slog.String("path", path), slog.Any("error", err))
+			failures = append(failures, fmt.Sprintf("%s: %v", path, err))
+		}
+	}
+	if len(failures) > 0 {
+		return api.CodeFailed, errors.New(strings.Join(failures, "; "))
+	}
+	return api.CodeSuccess, nil
+}
+
+func (h *Handler) contentType(name string) string {
+	if kind := mime.TypeByExtension(filepath.Ext(name)); kind != "" {
+		return kind
+	}
+	return "application/octet-stream"
+}
+
+func (h *Handler) listDirectory(root *os.Root, path string, file *os.File) (*iproto.SFileListRes, error) {
+	entries, err := file.ReadDir(-1)
+	if err != nil {
+		return nil, err
 	}
 
 	var infos = new(iproto.SFileListRes)
@@ -174,7 +313,7 @@ func (h *Handler) GetWorkspace(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	infos.Total = len(infos.Files)
-	httpx.Send(w, r, api.WithData(infos))
+	return infos, nil
 }
 
 // openWorkspace keeps operations rooted for their entire lifetime, avoiding

@@ -10,7 +10,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
-	"reflect"
 	"strings"
 	"time"
 
@@ -21,7 +20,6 @@ const (
 	defaultUserAgent      = "taskflow-client/v1"
 	defaultRequestTimeout = 30 * time.Second
 	maxBodyBytes          = 64 << 20
-	maxErrorBody          = 4 << 10
 )
 
 // Client talks to one TaskFlow server. It is safe for concurrent use.
@@ -110,14 +108,14 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 	return c, nil
 }
 
-// APIError is returned when the server reports a failure: either a non-2xx
-// HTTP answer or a response envelope / stream frame with a failing code.
+// APIError reports an HTTP error or a failed JSON-RPC call.
 type APIError struct {
-	// Status is the HTTP status; zero for errors that arrived over the stream.
+	// Status is the HTTP status for a failed handshake or HTTP request.
 	Status int
-	// Code is the TaskFlow code from the envelope; zero if none was sent.
+	// Code is the TaskFlow code from the RPC error, or zero if absent.
 	Code    api.Code
 	Message string
+	rpcErr  error
 }
 
 func (e *APIError) Error() string {
@@ -136,18 +134,25 @@ func (e *APIError) Error() string {
 	return b.String()
 }
 
+func (e *APIError) Unwrap() error { return e.rpcErr }
+
+func (c *Client) readAPIError(resp *http.Response) *APIError {
+	var message string
+	if resp.Body != nil {
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		message = strings.TrimSpace(string(body))
+	}
+	if message == "" {
+		message = http.StatusText(resp.StatusCode)
+	}
+	return &APIError{Status: resp.StatusCode, Message: message}
+}
+
 // IsNotFound reports whether err is a server answer meaning "no such thing".
 func IsNotFound(err error) bool {
 	var ae *APIError
 	return errors.As(err, &ae) && (ae.Status == http.StatusNotFound || ae.Code == api.CodeNoData)
-}
-
-// Result is a response whose Code is meaningful even on success: it carries the
-// run state of a task or step (running, pending, paused, failed, ...).
-type Result[T any] struct {
-	Code    api.Code
-	Message string
-	Data    T
 }
 
 func (c *Client) url(path string, q url.Values) string {
@@ -235,76 +240,15 @@ func (c *Client) roundTrip(ctx context.Context, method, path string, q url.Value
 	return nil, nil, lastErr
 }
 
-// readAPIError consumes and closes resp.
-func (c *Client) readAPIError(resp *http.Response) *APIError {
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-	ae := &APIError{Status: resp.StatusCode}
-	var env api.Response[any]
-	if json.Unmarshal(data, &env) == nil && (env.Code != 0 || len(env.Message) > 0) {
-		ae.Code, ae.Message = env.Code, env.Message.String()
-		return ae
-	}
-	ae.Message = strings.TrimSpace(string(data))
-	if ae.Message == "" {
-		ae.Message = http.StatusText(resp.StatusCode)
-	}
-	return ae
-}
-
-// call performs a request answered with the standard envelope and returns it
-// without judging the code.
-func (c *Client) call[T any](ctx context.Context, method, path string, q url.Values, body []byte, contentType string) (*api.Response[T], error) {
+// callHTTP performs an HTTP request whose response has no result to decode.
+func (c *Client) callHTTP(ctx context.Context, method, path string, q url.Values, body []byte, contentType string) error {
 	resp, cancel, err := c.roundTrip(ctx, method, path, q, body, contentType, "application/json")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer cancel()
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	env := new(api.Response[T])
-	if err := json.Unmarshal(data, env, api.JSONDuration); err != nil {
-		return nil, fmt.Errorf("client: decode response: %w", err)
-	}
-	return env, nil
-}
-
-func (c *Client) envelopeError[T any](env *api.Response[T]) *APIError {
-	return &APIError{Code: env.Code, Message: env.Message.String()}
-}
-
-// data returns the payload of an envelope that must be successful.
-func (c *Client) data[T any](env *api.Response[T], err error) (T, error) {
-	if err != nil {
-		var zero T
-		return zero, err
-	}
-	if env.Code != api.CodeSuccess {
-		var zero T
-		return zero, c.envelopeError(env)
-	}
-	return env.Data, nil
-}
-
-// ok requires a successful envelope and discards its payload.
-func (c *Client) ok(env *api.Response[any], err error) error {
-	_, err = c.data(env, err)
-	return err
-}
-
-// state returns the envelope as a Result. A non-success code is only an error
-// when the server sent no data with it.
-func (c *Client) state[T any](env *api.Response[T], err error) (*Result[T], error) {
-	if err != nil {
-		return nil, err
-	}
-	if env.Code != api.CodeSuccess && reflect.ValueOf(&env.Data).Elem().IsZero() {
-		return nil, c.envelopeError(env)
-	}
-	return &Result[T]{Code: env.Code, Message: env.Message.String(), Data: env.Data}, nil
+	return nil
 }
 
 func (c *Client) marshal(v any) ([]byte, error) {

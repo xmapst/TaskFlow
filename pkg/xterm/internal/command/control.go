@@ -445,8 +445,9 @@ func (f *Control) resetLine() {
 	f.escLen = 0
 }
 
-// These reports are emitted by xterm.js independently of keyboard input.
-// Drop them rather than forwarding untrusted escape sequences to the shell.
+// terminalReport matches the reports xterm.js emits independently of keyboard
+// input. They are dropped rather than forwarding untrusted escape sequences to
+// the shell.
 var terminalReport = regexp.MustCompile(`^\x1b\[(?:\??[0-9]{1,6};[0-9]{1,6}R|0n|\?(?:1;2|6)c|>(?:0;276;0|85;95;0|83;40003;0)c|[IO])$`)
 
 var editingKey = regexp.MustCompile(`^\x1b(?:[\[O][ABCDHF]|\[[13478]~)$`)

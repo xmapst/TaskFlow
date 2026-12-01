@@ -11,15 +11,61 @@ import (
 
 var zmodemSequence atomic.Uint64
 
+const (
+	readlinePromptStart = "\x1b[?2004h"
+	// ZMODEM aborts on five consecutive CAN. Ten are sent because a peer can
+	// swallow part of the run while switching protocol readers; the backspaces
+	// erase the CANs a peer echoes. Both numbers only add redundancy.
+	cancelSequence = "\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18" + "\b\b\b\b\b\b\b\b\b\b"
+	// A retry carries no backspaces: it only runs while the peer is silent, so
+	// there is no echo to erase, and it must not edit a shell line.
+	cancelRetry = "\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18"
+)
+
+// Bounds of the drain that follows a browser cancel. Output is discarded and
+// keyboard input is held back until the peer acknowledges, so every exit that
+// does not depend on the peer must be time-based.
+const (
+	cancelOutputSettle = 250 * time.Millisecond // silence that proves the shell is back, with job control
+	cancelBlindSettle  = time.Second            // same, when the platform cannot report job control
+	cancelDrainTimeout = 5 * time.Second        // hard cap; the peer is not coming back
+	cancelResendEvery  = 500 * time.Millisecond
+	cancelResendMax    = 3
+)
+
+// Reasons a canceled transfer stops draining; reported to SetOnDrained.
+const (
+	DrainPeerCAN = "peer_can" // the peer echoed its own cancellation
+	DrainPrompt  = "prompt"   // the shell printed its prompt
+	DrainSettled = "settled"  // the peer is gone and the PTY went quiet
+	DrainTimeout = "timeout"  // nothing above happened in time
+	DrainClosed  = "closed"   // the stream was finished
+)
+
 // Stream observes the PTY output to keep protocol bytes out of recordings.
 // With an auditor, it also holds each sender offer until authorized.
 type Stream struct {
-	mu      sync.Mutex
-	parser  *ZmodemParser
-	pending []byte
-	can     int
-	oo      int
-	closed  bool
+	mu                sync.Mutex
+	parser            *ZmodemParser
+	pending           []byte
+	can               int
+	oo                int
+	closed            bool
+	drainingCancel    bool
+	cancelCAN         int
+	cancelPadding     bool
+	cancelPrompt      int
+	cancelLastOutput  time.Time
+	cancelStarted     time.Time
+	cancelGen         uint64 // distinguishes drains, so a stale timer does nothing
+	cancelResends     int
+	cancelTimer       *time.Timer
+	childInForeground func() bool
+	write             func([]byte) error
+	onDrained         func(reason string)
+	drained           []string
+	now               func() time.Time
+	resendEvery       time.Duration
 
 	auditSink Auditor
 	audit     fileAudit
@@ -47,8 +93,34 @@ func (z *Stream) SetIdleTimeout(d time.Duration) {
 	z.idleTimeout = d
 }
 
+// SetChildInForeground supplies the PTY's job-control check for identifying
+// the shell prompt after a canceled transfer. Set it before using the stream.
+func (z *Stream) SetChildInForeground(check func() bool) {
+	z.childInForeground = check
+}
+
+// SetCancelWriter supplies a function that writes raw bytes to the PTY, used to
+// repeat the cancellation while a canceled peer stays silent. It may be called
+// from a timer goroutine.
+func (z *Stream) SetCancelWriter(write func([]byte) error) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.write = write
+}
+
+// SetOnDrained registers a callback for the end of a post-cancel drain, with
+// one of the Drain* reasons. It runs outside the stream lock, in order, and
+// before the output that follows the drain is published.
+func (z *Stream) SetOnDrained(fn func(reason string)) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.onDrained = fn
+}
+
 // NewStream creates a classifier and input gate for one terminal session.
-func NewStream() *Stream { return &Stream{parser: New()} }
+func NewStream() *Stream {
+	return &Stream{parser: New(), now: time.Now, resendEvery: cancelResendEvery}
+}
 
 // NewAuditedStream additionally reports protocol-observed per-file outcomes.
 // The sink runs synchronously outside parser locks; calls can be concurrent.
@@ -66,7 +138,8 @@ func NewAuditedStream(sink Auditor) *Stream {
 	return z
 }
 
-// Called with mu held. Counts describe protocol traffic, not file size.
+// logEnd logs the end of a transfer. Called with mu held. Counts describe
+// protocol traffic, not file size.
 func (z *Stream) logEnd(reason string) {
 	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		return
@@ -85,6 +158,12 @@ func (z *Stream) Output(data []byte) (forward, text []byte, err error) {
 	}
 	if z.closed {
 		return data, data, nil
+	}
+	if z.drainingCancel || z.cancelPadding {
+		data = z.drainCanceledOutput(data)
+		if len(data) == 0 {
+			return nil, nil, nil
+		}
 	}
 	if z.parser.IsStartSession() {
 		return z.outputTransfer(data)
@@ -144,6 +223,144 @@ func (z *Stream) Output(data []byte) (forward, text []byte, err error) {
 	return raw, plain, nil
 }
 
+// startDrain begins discarding output after a browser cancel. Called with mu held.
+func (z *Stream) startDrain() {
+	z.stopDrainTimer()
+	now := z.now()
+	z.drainingCancel, z.cancelPadding = true, false
+	z.cancelCAN, z.cancelPrompt, z.cancelResends = 0, 0, 0
+	z.cancelStarted, z.cancelLastOutput = now, now
+	z.cancelGen++
+	z.scheduleTick()
+}
+
+// endDrain leaves the drain for the given reason. Called with mu held; the
+// callback runs when the lock is released.
+func (z *Stream) endDrain(reason string) {
+	z.stopDrainTimer()
+	z.drainingCancel = false
+	if reason != DrainPeerCAN {
+		z.cancelPadding = false
+	}
+	slog.Debug("WebShell ZMODEM cancel drain ended", slog.Uint64("transfer_id", z.id), slog.String("reason", reason),
+		slog.Int64("elapsed_ms", z.now().Sub(z.cancelStarted).Milliseconds()), slog.Int("resends", z.cancelResends))
+	z.drained = append(z.drained, reason)
+}
+
+func (z *Stream) stopDrainTimer() {
+	if z.cancelTimer != nil {
+		z.cancelTimer.Stop()
+		z.cancelTimer = nil
+	}
+}
+
+// drainExpired reports why a drain no longer needs to wait for the peer, or "".
+// Called with mu held.
+func (z *Stream) drainExpired() string {
+	now := z.now()
+	if now.Sub(z.cancelStarted) >= cancelDrainTimeout {
+		return DrainTimeout
+	}
+	silence := now.Sub(z.cancelLastOutput)
+	switch {
+	case z.childInForeground == nil:
+		// Without job control a silent PTY is the only evidence available.
+		if silence >= cancelBlindSettle {
+			return DrainSettled
+		}
+	case silence >= cancelOutputSettle && !z.childInForeground():
+		return DrainSettled
+	}
+	return ""
+}
+
+func (z *Stream) scheduleTick() {
+	gen := z.cancelGen
+	z.cancelTimer = time.AfterFunc(z.resendEvery, func() { z.cancelTick(gen) })
+}
+
+// cancelTick ends an expired drain without waiting for input or output, and
+// repeats the cancellation a few times while the peer stays silent.
+func (z *Stream) cancelTick(gen uint64) {
+	z.mu.Lock()
+	if gen != z.cancelGen || !z.drainingCancel || z.closed {
+		z.mu.Unlock()
+		return
+	}
+	var resend []byte
+	if reason := z.drainExpired(); reason != "" {
+		z.endDrain(reason)
+	} else {
+		// Only while the job is provably alive: without job control, or once
+		// it is gone, a CAN could land in a shell that is already prompting.
+		if z.write != nil && z.childInForeground != nil && z.childInForeground() &&
+			z.cancelResends < cancelResendMax && z.now().Sub(z.cancelLastOutput) >= z.resendEvery {
+			z.cancelResends++
+			resend = []byte(cancelRetry)
+		}
+		z.scheduleTick()
+	}
+	write := z.write
+	z.unlockAndPublish()
+	if resend != nil {
+		if err := write(resend); err != nil {
+			slog.Debug("WebShell ZMODEM cancel resend failed", slog.Any("error", err))
+		}
+	}
+}
+
+// drainCanceledOutput drains in-flight protocol bytes up to the peer's
+// cancellation reply. The CAN sequence and its padding can span PTY reads or
+// share a read with shell text.
+func (z *Stream) drainCanceledOutput(data []byte) []byte {
+	if z.drainingCancel {
+		if z.now().Sub(z.cancelStarted) >= cancelDrainTimeout {
+			z.endDrain(DrainTimeout)
+			return data
+		}
+		z.cancelLastOutput = z.now()
+		// The peer acknowledges with CAN, but five in a row is all that is
+		// required: lrzsz answers with eight plus backspaces, which the
+		// padding strip below removes.
+		// Readline re-enables bracketed paste before displaying its prompt.
+		// Some peers return control to the shell without writing CAN back.
+		for i, b := range data {
+			if b == CAN {
+				z.cancelCAN++
+			} else {
+				z.cancelCAN = 0
+			}
+			if z.cancelCAN == len(AbortSession) {
+				z.endDrain(DrainPeerCAN)
+				z.cancelPadding = true
+				data = data[i+1:]
+				break
+			}
+			if b != readlinePromptStart[z.cancelPrompt] {
+				z.cancelPrompt = 0
+			}
+			if b == readlinePromptStart[z.cancelPrompt] {
+				z.cancelPrompt++
+			}
+			if z.cancelPrompt == len(readlinePromptStart) {
+				z.cancelPrompt = 0
+				if z.childInForeground == nil || !z.childInForeground() {
+					z.endDrain(DrainPrompt)
+					return append([]byte(readlinePromptStart), data[i+1:]...)
+				}
+			}
+		}
+		if z.drainingCancel {
+			return nil
+		}
+	}
+	for len(data) > 0 && (data[0] == CAN || data[0] == '\b') {
+		data = data[1:]
+	}
+	z.cancelPadding = len(data) == 0
+	return data
+}
+
 func (z *Stream) idleLimit() time.Duration {
 	if z.idleTimeout > 0 {
 		return z.idleTimeout
@@ -194,6 +411,9 @@ func (z *Stream) Finish() []byte {
 	}
 	z.closed = true
 	z.gate = nil
+	if z.drainingCancel {
+		z.endDrain(DrainClosed)
+	}
 	z.finishFileAudit(FileIncomplete, "terminal_session_closed")
 	z.audit.client = ZSession{}
 	if z.parser.IsStartSession() {
@@ -220,6 +440,16 @@ func (z *Stream) Accept(data []byte) ([]byte, bool, error) {
 func (z *Stream) AcceptTerminal(data []byte) (handled bool, forward []byte, canceled bool, err error) {
 	z.mu.Lock()
 	defer z.unlockAndPublish()
+	if z.drainingCancel {
+		// A shell without bracketed paste may be back at its prompt without
+		// a protocol reply. Resume input once the PTY has stopped emitting
+		// transfer data, or the drain has run out of time.
+		reason := z.drainExpired()
+		if reason == "" {
+			return true, nil, false, nil
+		}
+		z.endDrain(reason)
+	}
 	if z.gate == nil && z.blocked == nil {
 		return false, nil, false, nil
 	}
@@ -251,7 +481,7 @@ func (z *Stream) accept(data []byte) (forward []byte, canceled bool, err error) 
 		return nil, false, nil
 	}
 	defer func() {
-		if z.gate != nil && z.direction == TypeUpload {
+		if !canceled && z.gate != nil && z.direction == TypeUpload {
 			forward, err = z.filterOffer(forward)
 			if err != nil {
 				return
@@ -285,14 +515,11 @@ func (z *Stream) accept(data []byte) (forward []byte, canceled bool, err error) 
 		} else {
 			z.can = 0
 		}
-		if z.can == 5 {
+		if z.can == len(AbortSession) {
 			z.parser.Abort()
-			end := i + 1
-			// Keep the standard CAN/backspace cancellation padding.
-			for end < len(data) && (data[end] == 0x18 || data[end] == '\b') {
-				end++
-			}
-			return data[:end], true, nil
+			z.startDrain()
+			// The peer can consume a CAN while switching protocol readers.
+			return []byte(cancelSequence), true, nil
 		}
 		if awaitingEnd && b == 'O' {
 			z.oo++

@@ -1,9 +1,8 @@
 package storage
 
 import (
+	"database/sql"
 	"sync"
-
-	"gorm.io/gorm"
 
 	"github.com/xmapst/taskflow/internal/storage/models"
 )
@@ -15,7 +14,7 @@ var (
 
 // Init installs a default store only after initialization succeeds. Existing
 // handles retain their original database; this function does not close it.
-func Init(db *gorm.DB) error {
+func Init(db *sql.DB) error {
 	store, err := New(db)
 	if err != nil {
 		return err

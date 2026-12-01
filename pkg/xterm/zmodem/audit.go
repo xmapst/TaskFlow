@@ -159,13 +159,21 @@ func (z *Stream) filterOffer(data []byte) ([]byte, error) {
 	return wire, err
 }
 
-// Unlock before calling the external sink. Events from each individual
-// read are ordered; opposite-direction calls may deliver concurrently.
+// unlockAndPublish unlocks before calling the external sink. Events from each
+// individual read are ordered; opposite-direction calls may deliver
+// concurrently.
 func (z *Stream) unlockAndPublish() {
 	events := z.audit.events
 	z.audit.events = nil
 	sink := z.auditSink
+	drained, notify := z.drained, z.onDrained
+	z.drained = nil
 	z.mu.Unlock()
+	if notify != nil {
+		for _, reason := range drained {
+			notify(reason)
+		}
+	}
 	if sink == nil {
 		return
 	}

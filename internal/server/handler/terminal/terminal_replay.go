@@ -2,7 +2,7 @@ package terminal
 
 import (
 	"compress/gzip"
-	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,14 +13,9 @@ import (
 	"path"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"uuid"
 
-	"gorm.io/gorm"
-
-	"github.com/xmapst/taskflow/api"
-	"github.com/xmapst/taskflow/api/httpx"
 	"github.com/xmapst/taskflow/api/iproto"
 	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/internal/storage/models"
@@ -30,10 +25,6 @@ const castSuffix = ".cast.gz"
 
 // The recorder budgets 64 MiB before JSON escaping (up to six bytes per byte).
 const maxCastBytes = (6 * 64 << 20) + 4096
-
-// replayChunkSize is how much recording text one frame carries: enough to keep
-// the frame count low, small enough to stay well inside a write deadline.
-const replayChunkSize = 64 << 10
 
 func (h *Handler) listReplays(limit, offset int) (iproto.ReplayList, error) {
 	rows, total, err := storage.ReplayList(int64(offset), int64(limit))
@@ -108,7 +99,7 @@ func (h *Handler) GetTerminalReplay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	row, err := storage.Default().ReplayGet(id)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
 	}
@@ -142,86 +133,6 @@ func (h *Handler) GetTerminalReplay(w http.ResponseWriter, r *http.Request) {
 		slog.WarnContext(r.Context(), "incomplete WebShell replay stream", slog.Int64("bytes", n), slog.Any("error", err))
 		panic(http.ErrAbortHandler)
 	}
-}
-
-// openCast opens one finalized recording for replay. The cast is decompressed
-// while it is read, so a large recording never sits in memory whole.
-func (h *Handler) openCast(id string) (httpx.StreamSession, error) {
-	if !h.validReplayID(id) {
-		return nil, errors.New("replay not found")
-	}
-	row, err := storage.Default().ReplayGet(id)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, errors.New("replay not found")
-	}
-	if err != nil {
-		return nil, errors.New("could not open recording")
-	}
-	cast, err := h.openReplay(h.ReplayDir, row.Date, id, row.FilePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, errors.New("replay not found")
-	}
-	if err != nil {
-		return nil, errors.New("could not open recording")
-	}
-	reader, err := gzip.NewReader(cast)
-	if err != nil {
-		_ = cast.Close()
-		return nil, errors.New("invalid recording")
-	}
-	return &replayStream{cast: &castReader{Reader: reader, file: cast}}, nil
-}
-
-// castReader closes the decompressor and the file underneath it together.
-type castReader struct {
-	*gzip.Reader
-	file *os.File
-}
-
-func (c *castReader) Close() error {
-	err := c.Reader.Close()
-	if closeErr := c.file.Close(); err == nil {
-		err = closeErr
-	}
-	return err
-}
-
-// replayStream forwards one recording as chunks of its NDJSON text. Lines are
-// split by the client, so a chunk can end anywhere; the terminal frame rate
-// stays low even for a recording with hundreds of thousands of events.
-type replayStream struct {
-	cast  io.ReadCloser
-	bytes int64
-	once  sync.Once
-}
-
-func (r *replayStream) Next(ctx context.Context) (api.StreamFrame, error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return api.StreamFrame{}, err
-		}
-		chunk := make([]byte, replayChunkSize)
-		n, err := r.cast.Read(chunk)
-		if n > 0 {
-			r.bytes += int64(n)
-			if r.bytes >= maxCastBytes {
-				r.Close()
-				return api.StreamFrame{}, errors.New("recording exceeds the replay size limit")
-			}
-			return api.StreamFrame{Data: string(chunk[:n])}, nil
-		}
-		if err != nil {
-			r.Close()
-			if errors.Is(err, io.EOF) {
-				return api.StreamFrame{}, io.EOF
-			}
-			return api.StreamFrame{}, errors.New("could not read recording")
-		}
-	}
-}
-
-func (r *replayStream) Close() {
-	r.once.Do(func() { _ = r.cast.Close() })
 }
 
 func (h *Handler) openReplay(dir, date, id, name string) (*os.File, error) {

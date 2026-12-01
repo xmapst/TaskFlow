@@ -26,6 +26,13 @@ type Input struct {
 // before transport cancellation on normal exit or an in-session recording error.
 // A transport may also implement OnExit(code uint32) to learn the shell's exit
 // status; it runs just before OnFinish when the shell ended on its own.
+// OnSendFrame(context.Context, []byte, bool) may be implemented to receive a
+// hint that the output contains bytes excluded from the recording by ZMODEM.
+// Process all chunks in order because a chunk can contain both kinds of data.
+// OnCancelDrained(reason string) may be implemented to learn when a browser-
+// canceled transfer stops discarding output (see zmodem.Drain*). It runs before
+// the first output that follows, so a client can drop stale protocol frames
+// up to that point and no longer.
 type SessionIO interface {
 	OnReceive(context.Context) (Input, error)
 	OnSend(context.Context, []byte) error
@@ -76,6 +83,7 @@ func Run(ctx context.Context, transport SessionIO, cfg Config) (err error) {
 	}
 	control := command.New(cfg.Cols, cfg.CommandAudit, cfg.CommandIntercept, childInForeground)
 	transfer := zmodem.NewAuditedStream(cfg.FileAudit)
+	transfer.SetChildInForeground(childInForeground)
 	// A disconnect or transport error can bypass FinishOutput. Finalize
 	// after Attach has joined the pumps so no last file offer is missed.
 	defer transfer.Finish()

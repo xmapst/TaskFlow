@@ -1,15 +1,17 @@
 /**
- * 步骤详情实时订阅
+ * 步骤详情轮询
  *
- * 走实时连接 /api/v1/ws 的 step 主题，与 task 主题同构：每秒比对、
- * 变化才推，步骤进入终态后结束订阅（done）。
+ * 与任务详情同构：每秒调用一次 step.get，步骤进入终态后停止。
  *
  * 详情比列表项多出 kind / content / env / timeout / retryPolicy，是步骤抽屉里「配置」区域的唯一数据来源。
  */
 
 import { useEffect, useState } from 'react'
 import type { StepRes } from '@/types/api'
-import { stream } from '@/api/socket'
+import { getStep } from '@/api/step'
+import { isSettledCode, startPoll } from '@/api/poll'
+
+const POLL_INTERVAL = 1_000
 
 export interface StepDetailResult {
   step: StepRes | null
@@ -17,6 +19,7 @@ export interface StepDetailResult {
   message: string
   loading: boolean
   error: string | null
+  /** 是否仍在轮询（步骤未进入终态） */
   live: boolean
 }
 
@@ -42,40 +45,45 @@ export function useStepDetail(
     }
 
     let disposed = false
-    // 订阅后服务端立刻推首帧快照，不必先走 HTTP 取一次
     setStep(null)
     setCode(null)
     setMessage('')
     setLoading(true)
     setError(null)
+    setLive(true)
 
-    const subscription = stream().subscribe('step', { task: taskName, step: stepName }, {
-      onOpen: () => {
-        if (!disposed) setLive(true)
-      },
-      onUpdate: (frame) => {
-        if (disposed) return
-        if (frame.data) setStep(frame.data as StepRes)
-        setCode(frame.code ?? null)
-        setMessage(frame.message ?? '')
+    const stop = startPoll(async () => {
+      try {
+        const result = await getStep(taskName, stepName)
+        if (disposed) return true
+        if (!result.data) {
+          setError(result.message || '步骤不存在')
+          setLoading(false)
+          setLive(false)
+          return true
+        }
+        setStep(result.data)
+        setCode(result.code)
+        setMessage(result.message ?? '')
         setLoading(false)
         setError(null)
-      },
-      onDone: () => {
-        // 步骤进入终态，不会再有新帧
-        if (!disposed) setLive(false)
-      },
-      onError: (message) => {
-        if (!disposed) setError(message)
-      },
-      onClose: () => {
-        if (!disposed) setLive(false)
-      },
-    })
+        if (isSettledCode(result.code)) {
+          setLive(false)
+          return true
+        }
+        return false
+      } catch (reason) {
+        if (!disposed) {
+          setError(reason instanceof Error ? reason.message : '请求失败')
+          setLoading(false)
+        }
+        return false
+      }
+    }, POLL_INTERVAL)
 
     return () => {
       disposed = true
-      subscription.close()
+      stop()
       setLive(false)
     }
   }, [taskName, stepName])

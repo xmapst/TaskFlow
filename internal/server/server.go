@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xmapst/taskflow/api"
+	"github.com/xmapst/taskflow/api/wsrpc"
 	"github.com/xmapst/taskflow/internal/config"
 	"github.com/xmapst/taskflow/pkg/xnet/listener"
 	"github.com/xmapst/taskflow/pkg/xnet/sockets"
@@ -22,6 +23,7 @@ type Server struct {
 	listeners []net.Listener
 	http      *http.Server
 	tusd      http.Handler
+	rpc       *wsrpc.Server
 	wg        *sync.WaitGroup
 }
 
@@ -110,6 +112,14 @@ func (p *Server) Shutdown() {
 	// Cancel the server context first so streaming responses and upgraded
 	// WebSocket connections can exit before the listeners are closed.
 	p.cancel()
+
+	if p.rpc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := p.rpc.Shutdown(ctx); err != nil {
+			slog.Warn("JSON-RPC shutdown timed out", slog.Any("error", err))
+		}
+		cancel()
+	}
 
 	if p.http != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)

@@ -14,7 +14,7 @@ import (
 
 // GetStep 返回指定步骤的详情。
 // @Summary		详情
-// @Description	获取步骤详情；实时订阅走 /api/v1/ws 的 step 主题
+// @Description	获取步骤详情；服务端不主动推送，需要实时状态时由客户端轮询
 // @Tags		步骤
 // @Produce		application/json,application/yaml
 // @Param		task path string true "任务名称"
@@ -78,5 +78,5 @@ func (h *Handler) queryStep(taskName, stepName string) (api.Code, *iproto.SStepR
 			Secret: env.Secret,
 		})
 	}
-	return api.Code(data.Code), data, nil
+	return h.convertState(step.State.OrUnknown()), data, nil
 }

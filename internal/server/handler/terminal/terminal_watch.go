@@ -2,17 +2,10 @@ package terminal
 
 import (
 	"bytes"
-	"context"
-	"encoding/json/jsontext"
-	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/xmapst/taskflow/api"
-	"github.com/xmapst/taskflow/api/httpx"
 )
 
 // liveCast mirrors the recorder's filtered NDJSON, never the raw WebSocket
@@ -105,10 +98,6 @@ func (l *liveCast) close() {
 
 // WatchWebShell streams output only. The observer has no input channel.
 //
-// The shared WebSocket carries the same cast lines per frame (topic
-// terminal-watch); this endpoint is the plain-HTTP equivalent for clients that
-// would rather read a line stream than speak the multiplexed protocol.
-//
 // @Summary		观看终端会话
 // @Description	以 NDJSON 实时推送指定会话的 asciinema v2 录像行；只读，没有输入通道。首行固定为空行，随后每行是一个录像事件，空闲时每 15 秒发一个空行保活。
 // @Tags		终端
@@ -169,44 +158,4 @@ func (h *Handler) WatchWebShell(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-}
-
-// watch opens a read-only subscription to a live session's recorded output.
-func (h *Handler) watch(id string) (httpx.StreamSession, error) {
-	h.mu.Lock()
-	s := h.sessions[id]
-	h.mu.Unlock()
-	if s == nil {
-		return nil, errors.New("session not found")
-	}
-	lines, ok := s.live.subscribe()
-	if !ok {
-		return nil, errors.New("session ended or viewer limit reached")
-	}
-	return &watchStream{live: &s.live, lines: lines}, nil
-}
-
-// watchStream forwards the recorded cast lines of one session as they happen.
-// Each line is already JSON, so it travels as a raw value rather than a string
-// that the client would have to parse twice.
-type watchStream struct {
-	live  *liveCast
-	lines chan string
-	once  sync.Once
-}
-
-func (w *watchStream) Next(ctx context.Context) (api.StreamFrame, error) {
-	select {
-	case <-ctx.Done():
-		return api.StreamFrame{}, ctx.Err()
-	case line, ok := <-w.lines:
-		if !ok {
-			return api.StreamFrame{}, io.EOF
-		}
-		return api.StreamFrame{Data: jsontext.Value(line)}, nil
-	}
-}
-
-func (w *watchStream) Close() {
-	w.once.Do(func() { w.live.unsubscribe(w.lines) })
 }

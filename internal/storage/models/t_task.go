@@ -6,23 +6,21 @@ import (
 
 type STask struct {
 	SBase
-	Name    string        `json:"name,omitempty" gorm:"size:256;uniqueIndex;not null;comment:名称"`
-	Workdir string        `json:"workdir,omitempty" gorm:"size:256;not null;comment:工作路径(相对路径)"`
-	Timeout time.Duration `json:"timeout,omitempty" gorm:"not null;default:86400000000000;comment:超时时间"`
-	Cleanup bool          `json:"cleanup,omitempty" gorm:"not null;default:false;comment:任务结束后是否清理工作目录,默认保留"`
+	Name    string        `json:"name,omitempty"`
+	Workdir string        `json:"workdir,omitempty"` // 工作路径(相对路径)
+	Timeout time.Duration `json:"timeout,omitempty"`
+	Cleanup bool          `json:"cleanup,omitempty"` // 任务结束后是否清理工作目录,默认保留
 	STaskUpdate
 }
 
-func (t *STask) TableName() string {
-	return "t_task"
-}
-
+// STaskUpdate holds the mutable task columns. Update writes only the fields
+// that are set: a non-empty Message and non-nil pointers.
 type STaskUpdate struct {
-	Message  string     `json:"message,omitempty" gorm:"comment:消息"`
-	State    *State     `json:"state,omitempty" gorm:"index;not null;default:0;comment:状态"`
-	OldState *State     `json:"old_state,omitempty" gorm:"index;not null;default:0;comment:旧状态"`
-	STime    *time.Time `json:"s_time,omitempty" gorm:"comment:开始时间"`
-	ETime    *time.Time `json:"e_time,omitempty" gorm:"comment:结束时间"`
+	Message  string     `json:"message,omitempty"`
+	State    *State     `json:"state,omitempty"`
+	OldState *State     `json:"old_state,omitempty"`
+	STime    *time.Time `json:"s_time,omitempty"`
+	ETime    *time.Time `json:"e_time,omitempty"`
 }
 
 func (t *STaskUpdate) STimeStr() string {

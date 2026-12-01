@@ -15,3 +15,24 @@ type SFileListRes struct {
 }
 
 type SFilesRes []*SFileRes
+
+type WorkspaceDirectory struct {
+	Kind string `json:"kind"`
+	SFileListRes
+}
+
+type WorkspaceFile struct {
+	Kind        string `json:"kind"`
+	Name        string `json:"name"`
+	ContentType string `json:"contentType"`
+	Size        int64  `json:"size"`
+	Offset      int64  `json:"offset"`
+	EOF         bool   `json:"eof"`
+	Data        []byte `json:"data"`
+}
+
+type WorkspaceTarget struct {
+	Task   string `json:"task"`
+	Path   string `json:"path"`
+	Offset int64  `json:"offset"`
+}

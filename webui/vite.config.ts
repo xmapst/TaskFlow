@@ -1,10 +1,38 @@
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
+import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
+
+/**
+ * 构建产物逐个压成 name.gz 并删除原文件。
+ * Go 后端 go:embed 的是 .gz，请求带 gzip 时原样返回，否则现场解压（见 internal/server/frontend.go）。
+ * 这样二进制里的前端资源约缩小到原来的 1/4。
+ */
+function gzipOutput(): Plugin {
+  let outDir = ''
+  return {
+    name: 'taskflow-gzip-output',
+    apply: 'build',
+    enforce: 'post',
+    configResolved(config) {
+      outDir = resolve(config.root, config.build.outDir)
+    },
+    writeBundle() {
+      for (const entry of readdirSync(outDir, { recursive: true, withFileTypes: true })) {
+        if (!entry.isFile()) continue
+        const file = join(entry.parentPath, entry.name)
+        writeFileSync(`${file}.gz`, gzipSync(readFileSync(file), { level: 9 }))
+        rmSync(file)
+      }
+    },
+  }
+}
 
 export default defineConfig({
   base: '/',
-  plugins: [react()],
+  plugins: [react(), gzipOutput()],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
@@ -21,9 +49,6 @@ export default defineConfig({
         secure: false,
         ws: true,
       },
-      '/version': { target: 'http://localhost:2376', changeOrigin: false, secure: false },
-      '/healthyz': { target: 'http://localhost:2376', changeOrigin: false, secure: false },
-      '/heartbeat': { target: 'http://localhost:2376', changeOrigin: false, secure: false },
     },
   },
   build: {

@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// SameOrigin protects the unauthenticated local API, including upload handlers.
+// SameOrigin protects the unauthenticated local API.
 // Non-browser clients without Origin remain supported. Forwarded headers are not
 // trusted: reverse proxies must preserve Host and the externally visible scheme.
 func SameOrigin(next http.Handler) http.Handler {

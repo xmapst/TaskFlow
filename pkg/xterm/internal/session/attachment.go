@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -55,6 +56,9 @@ func newSessionAttachment(transport SessionIO, commands *command.Control, record
 	if recorder != nil {
 		a.record = recorder.Output
 	}
+	if h, ok := transport.(interface{ OnCancelDrained(string) }); ok {
+		transfer.SetOnDrained(h.OnCancelDrained)
+	}
 	return a
 }
 
@@ -84,6 +88,7 @@ func (a *sessionAttachment) ForwardInput(ctx context.Context, dst attach.Termina
 		return err
 	}
 	notice := func(data []byte) error { return a.publish(ctx, data, data) }
+	a.transfer.SetCancelWriter(write)
 	for ctx.Err() == nil {
 		frame, err := a.transport.OnReceive(ctx)
 		if err != nil {
@@ -159,6 +164,11 @@ func (a *sessionAttachment) publish(ctx context.Context, raw, text []byte) error
 		}
 	}
 	if len(raw) != 0 {
+		if framed, ok := a.transport.(interface {
+			OnSendFrame(context.Context, []byte, bool) error
+		}); ok {
+			return framed.OnSendFrame(ctx, raw, !bytes.Equal(raw, text))
+		}
 		return a.transport.OnSend(ctx, raw)
 	}
 	return nil

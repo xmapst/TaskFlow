@@ -386,7 +386,7 @@ function StepConfigFields({ step, steps, update, tab }: StepFieldsProps & { tab?
           <div className="task-create__fields task-create-config__grid">
             <label className="task-create-config__wide">审批请求地址<Input value={read('request', 'url')} onChange={(value) => edit('request', 'url', value)} placeholder="https://approval.example.com/requests" /></label>
             <div className="task-create-config__field"><span>请求方法</span><Select aria-label="请求方法" options={['POST', 'PUT']} value={read('request', 'method').trim().toUpperCase() || 'POST'} onChange={(value: string) => edit('request', 'method', value)} /></div>
-            <label className="task-create-config__wide">回调地址<Input value={read('callback', 'url')} onChange={(value) => edit('callback', 'url', value)} placeholder="https://runner.example.com/api/v1/approval/callback" /></label>
+            <label className="task-create-config__wide">回调地址<Input value={read('callback', 'url')} onChange={(value) => edit('callback', 'url', value)} placeholder="https://runner.example.com/api/v1/callback" /></label>
             <label>通过状态<Input value={read('callback', 'approved')} onChange={(value) => edit('callback', 'approved', value)} placeholder="approved" /></label>
             <label>拒绝状态<Input value={read('callback', 'rejected')} onChange={(value) => edit('callback', 'rejected', value)} placeholder="rejected" /></label>
           </div>

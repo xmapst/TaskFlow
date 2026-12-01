@@ -18,7 +18,6 @@ import (
 
 	"github.com/xmapst/xdag"
 	"go.uber.org/multierr"
-	"gorm.io/datatypes"
 	"sigs.k8s.io/yaml"
 
 	"github.com/xmapst/taskflow/api"
@@ -238,7 +237,7 @@ func (h *Handler) saveStep(taskName string, step *iproto.SStepReq) (err error) {
 		Name:     step.Name,
 		Desc:     step.Desc,
 		Kind:     step.Kind,
-		Options:  datatypes.JSON(step.Options),
+		Options:  models.JSON(step.Options),
 		Content:  step.Content,
 		Timeout:  step.Timeout,
 		Message:  "the step is waiting to be scheduled for execution",
@@ -246,8 +245,8 @@ func (h *Handler) saveStep(taskName string, step *iproto.SStepReq) (err error) {
 		State:    new(models.StatePending),
 		OldState: new(models.StatePending),
 	}
-	data.Routing = datatypes.NewJSONType(step.Routing)
-	data.RetryPolicy = datatypes.NewJSONType(step.RetryPolicy)
+	data.Routing = models.NewJSONType(step.Routing)
+	data.RetryPolicy = models.NewJSONType(step.RetryPolicy)
 	err = taskStorage.StepCreate(data)
 	if err != nil {
 		slog.Error(

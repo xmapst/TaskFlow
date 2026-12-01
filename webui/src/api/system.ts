@@ -1,14 +1,12 @@
-import { API } from '@/config/endpoints'
 import type { HealthyzRes, VersionRes } from '@/types/api'
-import { requestData } from './http'
 import { stream } from './socket'
 
 export function fetchVersion(): Promise<VersionRes> {
-  return requestData<VersionRes>(API.version())
+  return stream().call<VersionRes>('version.get')
 }
 
 export function fetchHealthyz(): Promise<HealthyzRes> {
-  return requestData<HealthyzRes>(API.healthyz())
+  return stream().call<HealthyzRes>('health.get')
 }
 
 export interface SystemDisk {
@@ -39,7 +37,7 @@ export function subscribeSystemInfo(
   onInfo: (info: SystemInfo) => void,
   onUnavailable: (message: string) => void,
 ): () => void {
-  const subscription = stream().subscribe('system', undefined, {
+  const subscription = stream().subscribe('system.watch', undefined, {
     onUpdate: (frame) => {
       if (!frame.data) {
         onUnavailable(frame.message || '暂时无法读取系统状态')

@@ -14,7 +14,7 @@ import (
 
 // GetTask 返回指定任务的详情。
 // @Summary		详情
-// @Description	获取任务详情；实时订阅走 /api/v1/ws 的 task 主题
+// @Description	获取任务详情；服务端不主动推送，需要实时状态时由客户端轮询
 // @Tags		任务
 // @Produce		application/json,application/yaml
 // @Param		task path string true "任务名称"

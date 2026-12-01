@@ -133,16 +133,10 @@ export function AppShell(): JSX.Element {
           <h1 className="shell__top-title">{currentLabel}</h1>
 
           <div className="shell__top-right">
-            <Tooltip
-              content={
-                healthy
-                  ? `服务正常${version ? ` · 构建于 ${version.buildTime}` : ''}`
-                  : '无法连接到服务，请检查后端是否运行'
-              }
-            >
-              <span className={`shell__health${healthy ? '' : ' shell__health--down'}`}>
+            <Tooltip>
+              <span className={`shell__health${healthy === null ? ' shell__health--pending' : healthy ? '' : ' shell__health--down'}`}>
                 <span className="shell__health-dot" />
-                {healthy ? '服务正常' : '服务不可达'}
+                {healthy === null ? '连接中' : healthy ? '服务正常' : '服务不可达'}
               </span>
             </Tooltip>
 

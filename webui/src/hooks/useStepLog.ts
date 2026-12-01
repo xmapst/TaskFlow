@@ -1,25 +1,30 @@
 /**
- * 步骤日志实时订阅
+ * 步骤日志轮询
  *
- * 走实时连接 /api/v1/ws 的 step-log 主题。后端行为要点：
- *  - running 状态下按 latestLine 增量推送，每 300ms 一轮，无新行不发帧；
- *  - pending / paused / unknown 各只推一次占位说明；
- *  - 步骤进入终态后推完最后一批即结束订阅（done）；
- *  - 日志行自带 line 行号，可据此去重 —— 重连后订阅会重建、后端从头推，
- *    不去重会出现整段重复。
+ * 后端不主动推送日志：前端带着偏移量（已读到的最后一行行号）调用 step.log，
+ * 每次只取行号更大的增量。
+ *  - running 状态每 300ms 取一次；
+ *  - pending / paused 没有真实日志，按较慢的间隔继续等；
+ *  - 步骤进入终态后，再取到一次「没有新行」即说明日志完整，停止轮询；
+ *  - 偏移量只随真实日志行推进，不会因重试而重复收录。
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { StepLogRes } from '@/types/api'
-import { stream } from '@/api/socket'
+import { getStepLog } from '@/api/step'
+import { isSettledCode, startPoll } from '@/api/poll'
 
 /** 单个步骤保留的最大行数。超出后丢弃最旧的行，防止长任务耗尽内存 */
 const MAX_LINES = 20_000
+/** 偏移量取 -1 表示从头开始 */
+const FROM_START = -1
+const POLL_INTERVAL = 300
 
 export interface StepLogResult {
   lines: StepLogRes[]
+  /** 是否仍在轮询（日志未取完） */
   live: boolean
-  /** 服务端已推完 */
+  /** 日志已完整取回 */
   finished: boolean
   /** 是否被截断（达到行数上限） */
   truncated: boolean
@@ -32,35 +37,10 @@ export function useStepLog(taskName: string | null, stepName: string | null): St
   const [finished, setFinished] = useState(false)
   const [truncated, setTruncated] = useState(false)
 
-  /** 已收录的行号，用于跨帧与重连去重 */
-  const seenLines = useRef<Set<number>>(new Set())
-  /** 批量缓冲：后端每 300ms 一帧，React 逐帧 setState 会造成大量重渲染 */
-  const buffer = useRef<StepLogRes[]>([])
-  const flushTimer = useRef<number | null>(null)
-
-  const flush = useCallback(() => {
-    flushTimer.current = null
-    if (buffer.current.length === 0) return
-    const incoming = buffer.current
-    buffer.current = []
-
-    setLines((previous) => {
-      const merged = previous.concat(incoming)
-      if (merged.length <= MAX_LINES) return merged
-      setTruncated(true)
-      return merged.slice(merged.length - MAX_LINES)
-    })
-  }, [])
-
-  const scheduleFlush = useCallback(() => {
-    if (flushTimer.current !== null) return
-    // 120ms 合批：既保证观感上的实时，又把重渲染次数压到每秒 8 次左右
-    flushTimer.current = window.setTimeout(flush, 120)
-  }, [flush])
+  /** 已读到的最后一行行号；清空显示不重置它，否则会把已读日志重新取一遍 */
+  const offset = useRef(FROM_START)
 
   const clear = useCallback(() => {
-    buffer.current = []
-    seenLines.current.clear()
     setLines([])
     setTruncated(false)
   }, [])
@@ -74,60 +54,49 @@ export function useStepLog(taskName: string | null, stepName: string | null): St
     }
 
     // 切换步骤时重置全部累积状态
-    buffer.current = []
-    seenLines.current = new Set()
+    offset.current = FROM_START
     setLines([])
     setTruncated(false)
     setFinished(false)
+    setLive(true)
 
     let disposed = false
 
-    const subscription = stream().subscribe(
-      'step-log',
-      { task: taskName, step: stepName },
-      {
-        onOpen: () => {
-          if (!disposed) setLive(true)
-        },
-        onUpdate: (frame) => {
-          if (disposed) return
-          const incoming = frame.data as StepLogRes[] | undefined
-          if (!incoming || incoming.length === 0) return
-
-          for (const line of incoming) {
-            // 行号去重：重连后订阅重建、后端从头推送，此处过滤已收录的行
-            if (seenLines.current.has(line.line)) continue
-            seenLines.current.add(line.line)
-            buffer.current.push(line)
-          }
-          scheduleFlush()
-        },
-        onDone: () => {
-          if (disposed) return
+    const stop = startPoll(async () => {
+      try {
+        const result = await getStepLog(taskName, stepName, offset.current)
+        if (disposed) return true
+        const incoming = result.data ?? []
+        if (incoming.length > 0) {
+          offset.current = incoming.at(-1)?.line ?? offset.current
+          setLines((previous) => {
+            const merged = previous.concat(incoming)
+            if (merged.length <= MAX_LINES) return merged
+            setTruncated(true)
+            return merged.slice(merged.length - MAX_LINES)
+          })
+          // 这一批之后可能还有，不能据此判定结束
+          return false
+        }
+        if (isSettledCode(result.code)) {
+          // 终态且没有新行：日志已完整
           setLive(false)
-          // 先冲刷缓冲，确保最后一批日志不丢
-          flush()
           setFinished(true)
-        },
-        onError: () => {
-          // 交由重连机制处理，行号去重保证重连后不重复
-        },
-        onClose: () => {
-          if (!disposed) setLive(false)
-        },
-      },
-    )
+          return true
+        }
+        return false
+      } catch {
+        // 断线等瞬时错误：保留偏移量，下一轮接着取
+        return false
+      }
+    }, POLL_INTERVAL)
 
     return () => {
       disposed = true
-      if (flushTimer.current !== null) {
-        window.clearTimeout(flushTimer.current)
-        flushTimer.current = null
-      }
-      subscription.close()
+      stop()
       setLive(false)
     }
-  }, [taskName, stepName, flush, scheduleFlush])
+  }, [taskName, stepName])
 
   return { lines, live, finished, truncated, clear }
 }

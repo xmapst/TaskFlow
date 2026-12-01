@@ -171,7 +171,7 @@ export function LoadingBlock({ tip = '加载中' }: { tip?: string }): JSX.Eleme
 
 export interface LiveBadgeProps {
   live: boolean
-  /** 服务端已推完数据（任务进入终态） */
+  /** 已经读完数据（任务进入终态） */
   finished?: boolean
   /** 自定义标签文案 */
   label?: string
@@ -186,7 +186,7 @@ export interface LiveBadgeProps {
 export function LiveBadge({ live, finished, label }: LiveBadgeProps): JSX.Element {
   if (finished) {
     return (
-      <span className="live-badge live-badge--done" title="服务端已推送完毕">
+      <span className="live-badge live-badge--done" title="数据已读完">
         <span className="live-badge__dot" />
         {label ?? '已结束'}
       </span>

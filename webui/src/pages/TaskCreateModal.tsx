@@ -67,7 +67,7 @@ export function validate(text: string, format: TaskFormat = 'yaml'): ValidationR
     }
   }
 
-  if ('name' in task || 'desc' in task) errors.push('任务顶层不再接受 name 或 desc；任务名由服务端生成，可用 workdir 指定工作目录')
+  if ('name' in task || 'desc' in task) errors.push('任务顶层不支持 name 或 desc；任务名由服务端生成，可用 workdir 指定工作目录')
   const workdirError = taskWorkdirError(task.workdir)
   if (workdirError) errors.push(workdirError)
   if (task.cleanup != null && typeof task.cleanup !== 'boolean') errors.push('任务 cleanup 必须是布尔值（true 或 false）')

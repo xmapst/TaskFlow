@@ -22,9 +22,9 @@ export const STATE = {
   SKIPPED: 'skipped',
 } as const satisfies Record<string, ExecState>
 
-/** 后端 api.Code，见 api/response.go。 */
+/** 后端 api.Code，见 api/def.go。 */
 export const CODE = {
-  SUCCESS: 0,
+  SUCCESS: 1000,
   RUNNING: 1001,
   FAILED: 1002,
   NO_DATA: 1003,
@@ -33,7 +33,6 @@ export const CODE = {
   SKIPPED: 1006,
 } as const satisfies Record<string, ResponseCode>
 
-/** 仅 code 0 代表业务成功 */
 export const isSuccessCode = (code: number): boolean => code === CODE.SUCCESS
 
 /**

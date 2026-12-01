@@ -21,6 +21,7 @@ import (
 
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/iproto"
+	"github.com/xmapst/taskflow/internal/event"
 	"github.com/xmapst/taskflow/internal/storage"
 )
 
@@ -126,6 +127,7 @@ func (r *approvalRunner) await(ctx context.Context, inbox *Inbox, config iproto.
 				return err
 			}
 			r.storage.Log().Write("Waiting for external approval")
+			event.Send(iproto.EventWaitingApproval, identity.TaskName, identity.StepName, "")
 			return nil
 		},
 	)
@@ -133,8 +135,10 @@ func (r *approvalRunner) await(ctx context.Context, inbox *Inbox, config iproto.
 		return err
 	}
 	if decision.Status != config.Callback.Approved {
+		event.Send(iproto.EventRejected, identity.TaskName, identity.StepName, "")
 		return errApprovalRejected
 	}
+	event.Send(iproto.EventApproved, identity.TaskName, identity.StepName, "")
 	return nil
 }
 

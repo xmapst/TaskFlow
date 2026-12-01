@@ -9,11 +9,14 @@ import (
 	"github.com/xmapst/xdag"
 
 	"github.com/xmapst/taskflow/api"
+	"github.com/xmapst/taskflow/api/iproto"
+	"github.com/xmapst/taskflow/internal/event"
 	"github.com/xmapst/taskflow/internal/storage/models"
 )
 
-// Scheduler owns all execution gates and cancellation contexts. This lock only
-// serializes database bookkeeping and optional auto-resume timers with cleanup.
+// schedulerControl wraps the scheduler, which owns all execution gates and
+// cancellation contexts. Its lock only serializes database bookkeeping and
+// optional auto-resume timers with cleanup.
 type schedulerControl struct {
 	mu        sync.Mutex
 	scheduler *xdag.Scheduler
@@ -93,6 +96,7 @@ func (t *sTask) controlLocked(name, action, duration string) error {
 				t.scheduler.Resume()
 				return err
 			}
+			event.Send(iproto.EventPaused, t.taskName, "", "has been paused")
 		} else {
 			t.scheduler.Resume()
 			t.stopTimerLocked(name)
@@ -105,6 +109,7 @@ func (t *sTask) controlLocked(name, action, duration string) error {
 				}); err != nil {
 					return err
 				}
+				event.Send(iproto.EventResumed, t.taskName, "", "has been resumed")
 			}
 		}
 	} else {
@@ -132,6 +137,7 @@ func (t *sTask) controlLocked(name, action, duration string) error {
 				_ = t.scheduler.ResumeTask(name)
 				return err
 			}
+			event.Send(iproto.EventPaused, t.taskName, name, "has been paused")
 		case "resume":
 			t.stopTimerLocked(name)
 			delete(t.pauses, name)
@@ -146,6 +152,7 @@ func (t *sTask) controlLocked(name, action, duration string) error {
 				}); err != nil {
 					return err
 				}
+				event.Send(iproto.EventResumed, t.taskName, name, "has been resumed")
 			}
 		case "kill":
 			t.stopTimerLocked(name)
@@ -153,13 +160,22 @@ func (t *sTask) controlLocked(name, action, duration string) error {
 			if err = t.scheduler.CancelTask(name, xdag.WithCause(api.ErrExecKilled)); err != nil {
 				return err
 			}
-			return step.stg.Update(&models.SStepUpdate{
+			if err = step.stg.Update(&models.SStepUpdate{
 				State:    new(models.StateFailed),
 				OldState: row.State,
 				Code:     new(api.ExecCodeKilled),
 				ETime:    new(time.Now()),
 				Message:  "has been killed",
-			})
+			}); err != nil {
+				return err
+			}
+			// 运行中的步骤由 Execute 在收尾时宣布结果；这里只补宣布还没开始执行的步骤，
+			// 并标记已宣布，避免 finalizeSteps 再发一次。
+			if row.State == nil || *row.State != models.StateRunning {
+				step.terminal = true
+				event.Send(iproto.EventKilled, t.taskName, name, "has been killed")
+			}
+			return nil
 		}
 	}
 	if action == "pause" {

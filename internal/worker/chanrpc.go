@@ -5,6 +5,7 @@ import (
 
 	"github.com/xmapst/taskflow/api/iproto"
 	"github.com/xmapst/taskflow/internal/chanrpc"
+	"github.com/xmapst/taskflow/internal/event"
 	"github.com/xmapst/taskflow/internal/runner"
 )
 
@@ -58,7 +59,11 @@ func (w *Worker) dispatchTask(message iproto.TaskSubmission) (struct{}, error) {
 	}); err != nil {
 		return struct{}{}, err
 	}
-	return struct{}{}, <-claimed
+	if err := <-claimed; err != nil {
+		return struct{}{}, err
+	}
+	event.Send(iproto.EventQueued, message.Name, "", "")
+	return struct{}{}, nil
 }
 
 func (w *Worker) controlTask(message iproto.TaskControl) (struct{}, error) {

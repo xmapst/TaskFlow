@@ -95,8 +95,9 @@ func (l Lockfile) TryLock() error {
 	return l.withGuard(l.tryLock)
 }
 
-// POSIX record locks are per-process. Keep goroutines from independently
-// opening or closing the same guard while one goroutine holds its lock.
+// guardMu serializes access to the guard file: POSIX record locks are
+// per-process, so goroutines must not independently open or close the same
+// guard while one of them holds its lock.
 var guardMu sync.Mutex
 
 func (l Lockfile) withGuard(fn func() error) error {

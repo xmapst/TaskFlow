@@ -26,12 +26,11 @@ export const WS_BASE = ((): string => {
 })()
 
 const API_V1 = `${HTTP_BASE}/api/v1`
-const WS_V1 = `${WS_BASE}/api/v1`
 
 /** 路径段编码：任务名与步骤名允许中文及 -_.~，需转义后拼接 */
 const seg = (value: string): string => encodeURIComponent(value)
 
-/** HTTP 接口端点：任务与步骤的读写、终端的会话与录像都在实时连接上，这里只剩工作目录、上传与系统类接口 */
+/** HTTP 接口端点：工作目录、tus 上传、系统类接口，以及终端的会话与录像 */
 export const API = {
   workspace: (task: string): string => `${API_V1}/task/${seg(task)}/workspace`,
 
@@ -43,25 +42,31 @@ export const API = {
   version: (): string => `${HTTP_BASE}/version`,
   healthyz: (): string => `${HTTP_BASE}/healthyz`,
   heartbeat: (): string => `${HTTP_BASE}/heartbeat`,
+
+  /** 在线终端会话列表（GET）与强制断开（DELETE .../{id}） */
+  terminalSessions: (): string => `${API_V1}/terminal/sessions`,
+  terminalSession: (id: string): string => `${API_V1}/terminal/sessions/${seg(id)}`,
+  /** 只读观看：NDJSON 流 */
+  terminalWatch: (id: string): string => `${API_V1}/terminal/sessions/${seg(id)}/watch`,
+  terminalReplays: (): string => `${API_V1}/terminal/replays`,
+  terminalReplay: (id: string): string => `${API_V1}/terminal/replays/${seg(id)}`,
 } as const
 
 /**
  * WebSocket 端点。
  *
- * 后端只有两条连接，职责不同：
- *  - /api/v1/ws：常驻的编排连接，主题 event / system / tasks / task / steps /
- *    step / step-log / terminal-sessions / terminal-watch / terminal-replay，
- *    调用 task.* / step.manage / system.update / terminal.disconnect / replay.list；
+ * 后端有两条连接，职责不同：
+ *  - /api/v1/ws：常驻的 JSON-RPC 连接，只保留 event.watch / system.watch 两个订阅，
+ *    其余（task.* / step.* / workspace.* 等）都是普通调用，前端按需轮询；
  *  - /api/v1/terminal：交互式 shell，按需建立，关掉终端即断开。
- *
- * 工作目录的列表、下载、上传与删除仍走 HTTP。
  */
 export const WS = {
   /** cols/rows 为浏览器端初始终端尺寸，用于创建 PTY 和录像头；缺省时后端用 80x24。 */
   terminal: (size?: { cols: number; rows: number }): string =>
     size && size.cols > 0 && size.rows > 0
-      ? `${WS_V1}/terminal?cols=${Math.trunc(size.cols)}&rows=${Math.trunc(size.rows)}`
-      : `${WS_V1}/terminal`,
-  /** 全站唯一的实时连接 */
-  stream: (): string => `${WS_V1}/ws`,
+      ? `${WS_BASE}/api/v1/terminal?cols=${Math.trunc(size.cols)}&rows=${Math.trunc(size.rows)}`
+      : `${WS_BASE}/api/v1/terminal`,
+  /** 编排连接：事件与系统订阅，以及一次性调用 */
+  stream: (): string => `${WS_BASE}/api/v1/ws`,
 } as const
+

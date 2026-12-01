@@ -53,7 +53,10 @@ function openTerminal(host: HTMLDivElement, update: (state: TransferState) => vo
   let protocol = false
   const selectedTransfer = () => zmodem
   const sendInput = (data: Uint8Array<ArrayBuffer>, utf8: boolean) => {
-    if (selectedTransfer().busy) return
+    if (selectedTransfer().busy) {
+      if (data.length === 1 && data[0] === 0x03) selectedTransfer().cancel()
+      return
+    }
     for (const chunk of terminalInputChunks(data, utf8)) {
       if (ws.readyState !== WebSocket.OPEN) break
       send(chunk)
@@ -83,10 +86,17 @@ function openTerminal(host: HTMLDivElement, update: (state: TransferState) => vo
     if (typeof data === 'string') {
       let message
       try { message = JSON.parse(data) } catch { return }
-      if (!protocol && message?.zmodem === true) {
+      if (typeof message?.banner === 'string') {
+        // 会话须知：只显示在本地终端里，不进入 PTY，也不会写进录像。
+        term.writeln(`\x1b[2m${message.banner.replace(/[\x00-\x1f\x7f]/g, ' ')}\x1b[0m`)
+      } else if (!protocol && message?.zmodem === true) {
         protocol = true
         connected(true)
         debug('server capability received', { protocol: 'zmodem' })
+      } else if (message?.zmodemCancelDone === true) {
+        // The server finished draining a canceled transfer; output is terminal data again.
+        zmodem.cancelDone()
+        debug('cancel drained', { reason: String(message.reason ?? '') })
       }
     } else if (protocol) zmodem.consume(data)
     else term.write(new Uint8Array(data))

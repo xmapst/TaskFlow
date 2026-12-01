@@ -7,20 +7,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"time"
 
-	"github.com/go-gorm/caches/v4"
 	"github.com/xmapst/xslog"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
-	"gorm.io/gorm/schema"
 
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/internal/storage/models"
 	"github.com/xmapst/taskflow/pkg/lockfile"
 	"github.com/xmapst/taskflow/pkg/utility"
-	"github.com/xmapst/taskflow/pkg/xsqlite"
 )
 
 var (
@@ -122,33 +116,7 @@ func (c AppConfig) initStorage() (err error) {
 		"database configured",
 		slog.String("path", file),
 	)
-	dialector := xsqlite.Open(storage.SQLiteDSN(file))
-	gromConf := &gorm.Config{
-		NamingStrategy: schema.NamingStrategy{
-			SingularTable:       true,
-			NoLowerCase:         false,
-			IdentifierMaxLength: 256,
-		},
-		Logger: logger.NewSlogLogger(slog.Default(), logger.Config{
-			SlowThreshold:             200 * time.Millisecond,
-			Colorful:                  false,
-			IgnoreRecordNotFoundError: true,
-			LogLevel:                  logger.Error,
-		}),
-		SkipDefaultTransaction: true,
-		FullSaveAssociations:   true,
-		TranslateError:         true,
-	}
-	db, err := gorm.Open(dialector, gromConf)
-	if err != nil {
-		slog.Error(
-			"operation failed",
-			slog.Any("error", err),
-		)
-		return err
-	}
-
-	sqlDB, err := db.DB()
+	sqlDB, err := storage.Open(file)
 	if err != nil {
 		slog.Error(
 			"operation failed",
@@ -165,13 +133,7 @@ func (c AppConfig) initStorage() (err error) {
 		}
 	}()
 
-	if err = db.Use(&caches.Caches{Conf: &caches.Config{
-		Easer: true,
-	}}); err != nil {
-		return fmt.Errorf("initialize database cache: %w", err)
-	}
-
-	if err = storage.Init(db); err != nil {
+	if err = storage.Init(sqlDB); err != nil {
 		slog.Error(
 			"operation failed",
 			slog.Any("error", err),

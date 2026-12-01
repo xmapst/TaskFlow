@@ -21,7 +21,8 @@ import (
 	"github.com/xmapst/taskflow/pkg/selfupdate"
 )
 
-// Bound both checksum and binary downloads, including response body reads.
+// updateHTTPClient bounds both checksum and binary downloads, including
+// response body reads.
 var updateHTTPClient = &http.Client{
 	Timeout: 5 * time.Minute,
 }
