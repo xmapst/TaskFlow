@@ -15,7 +15,7 @@ require (
 	github.com/moby/moby/client v0.6.3
 	github.com/netresearch/go-cron v0.19.0
 	github.com/pires/go-proxyproto v0.16.0
-	github.com/shirou/gopsutil/v4 v4.26.10
+	github.com/shirou/gopsutil/v4 v4.26.11
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	github.com/tidwall/gjson v1.20.7
@@ -29,7 +29,7 @@ require (
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 	sigs.k8s.io/yaml v1.6.0
 )
 
