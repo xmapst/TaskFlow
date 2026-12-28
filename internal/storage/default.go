@@ -52,11 +52,6 @@ func TaskCreate(task *models.STask) error { return Default().TaskCreate(task) }
 // TaskCount counts tasks in the specified state.
 func TaskCount(state models.State) int64 { return Default().TaskCount(state) }
 
-// TaskList lists tasks using the default store.
-func TaskList(page, pageSize int64, prefix string) (models.STasks, int64) {
-	return Default().TaskList(page, pageSize, prefix)
-}
-
 func ReplayCreate(replay *models.SReplay) error { return Default().ReplayCreate(replay) }
 
 func ReplayList(offset, limit int64) ([]models.SReplay, int64, error) {

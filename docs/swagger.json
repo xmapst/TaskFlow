@@ -823,7 +823,7 @@
                 }
             },
             "delete": {
-                "description": "删除指定任务",
+                "description": "仅允许删除已结束的任务。等待、运行或暂停中的任务需先终止。",
                 "produces": [
                     "application/json",
                     "application/yaml"
@@ -1004,7 +1004,7 @@
         },
         "/api/v1/task/{task}/step/{step}/log": {
             "get": {
-                "description": "指定任务指定步骤的执行输出。不带 offset 时返回完整快照；带 offset（已读到的最后一行行号，-1 表示从头开始）时只返回行号大于 offset 的日志，单次最多 500 行。客户端以返回的最后一行行号作为下一次的 offset 轮询；响应码为终态（成功/失败/跳过）且返回为空时表示日志已读完。服务端不主动推送。",
+                "description": "指定任务指定步骤的执行输出。不带 offset 时返回完整快照；带 offset（已读到的最后一行行号，-1 表示从头开始）时只返回行号大于 offset 的日志，单次最多 500 行。以 nextOffset 为下一轮 offset，done 为 true 表示步骤已结束且日志已读完。读取失败时保留原 offset 重试。",
                 "produces": [
                     "application/json",
                     "application/yaml"
@@ -1039,7 +1039,13 @@
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/api.Response-iproto_SStepLogsRes"
+                            "$ref": "#/definitions/iproto.SStepLogPageRes"
+                        }
+                    },
+                    "500": {
+                        "description": "日志读取失败",
+                        "schema": {
+                            "type": "string"
                         }
                     }
                 }
@@ -1524,26 +1530,6 @@
                 }
             }
         },
-        "api.Response-iproto_SStepLogsRes": {
-            "type": "object",
-            "properties": {
-                "code": {
-                    "$ref": "#/definitions/api.Code"
-                },
-                "data": {
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/iproto.SStepLogRes"
-                    }
-                },
-                "message": {
-                    "type": "string"
-                },
-                "timestamp": {
-                    "type": "integer"
-                }
-            }
-        },
         "api.Response-iproto_SStepRes": {
             "type": "object",
             "properties": {
@@ -1849,6 +1835,32 @@
                 },
                 "trigger": {
                     "type": "string"
+                }
+            }
+        },
+        "iproto.SStepLogPageRes": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "$ref": "#/definitions/api.Code"
+                },
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/iproto.SStepLogRes"
+                    }
+                },
+                "done": {
+                    "type": "boolean"
+                },
+                "message": {
+                    "type": "string"
+                },
+                "nextOffset": {
+                    "type": "integer"
+                },
+                "timestamp": {
+                    "type": "integer"
                 }
             }
         },

@@ -98,9 +98,6 @@ func (t *sTask) controlLocked(name, action, duration string) error {
 			}
 			event.Send(iproto.EventPaused, t.taskName, "", "has been paused")
 		} else {
-			t.scheduler.Resume()
-			t.stopTimerLocked(name)
-			delete(t.pauses, name)
 			if row.State != nil && *row.State == models.StatePaused {
 				if err = t.stg.Update(&models.STaskUpdate{
 					State:    row.OldState,
@@ -111,11 +108,17 @@ func (t *sTask) controlLocked(name, action, duration string) error {
 				}
 				event.Send(iproto.EventResumed, t.taskName, "", "has been resumed")
 			}
+			t.scheduler.Resume()
+			t.stopTimerLocked(name)
+			delete(t.pauses, name)
 		}
 	} else {
 		step, ok := t.dagTasks[name].(*sStep)
 		if !ok {
 			return errors.New("step not found")
+		}
+		if step.finished || step.terminal || t.scheduler.State(name).Done() {
+			return errors.New("step is no longer controllable")
 		}
 		row, err := step.stg.Get()
 		if err != nil {
@@ -139,11 +142,6 @@ func (t *sTask) controlLocked(name, action, duration string) error {
 			}
 			event.Send(iproto.EventPaused, t.taskName, name, "has been paused")
 		case "resume":
-			t.stopTimerLocked(name)
-			delete(t.pauses, name)
-			if err = t.scheduler.ResumeTask(name); err != nil {
-				return err
-			}
 			if row.State != nil && *row.State == models.StatePaused {
 				if err = step.stg.Update(&models.SStepUpdate{
 					State:    row.OldState,
@@ -152,30 +150,27 @@ func (t *sTask) controlLocked(name, action, duration string) error {
 				}); err != nil {
 					return err
 				}
+			}
+			if err = t.scheduler.ResumeTask(name); err != nil {
+				return err
+			}
+			t.stopTimerLocked(name)
+			delete(t.pauses, name)
+			if row.State.OrUnknown() == models.StatePaused {
 				event.Send(iproto.EventResumed, t.taskName, name, "has been resumed")
 			}
 		case "kill":
-			t.stopTimerLocked(name)
-			delete(t.pauses, name)
 			if err = t.scheduler.CancelTask(name, xdag.WithCause(api.ErrExecKilled)); err != nil {
 				return err
 			}
-			if err = step.stg.Update(&models.SStepUpdate{
-				State:    new(models.StateFailed),
-				OldState: row.State,
-				Code:     new(api.ExecCodeKilled),
-				ETime:    new(time.Now()),
-				Message:  "has been killed",
-			}); err != nil {
-				return err
+			step.finished = true
+			t.stopTimerLocked(name)
+			// Paused steps can still be running an attempt. Publish their
+			// terminal state only once the runner has finished writing output.
+			if step.running {
+				return nil
 			}
-			// 运行中的步骤由 Execute 在收尾时宣布结果；这里只补宣布还没开始执行的步骤，
-			// 并标记已宣布，避免 finalizeSteps 再发一次。
-			if row.State == nil || *row.State != models.StateRunning {
-				step.terminal = true
-				event.Send(iproto.EventKilled, t.taskName, name, "has been killed")
-			}
-			return nil
+			return t.persistStep(context.Background(), name, xdag.StateCanceled, api.ErrExecKilled)
 		}
 	}
 	if action == "pause" {

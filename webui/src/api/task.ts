@@ -30,13 +30,16 @@ export function normalizeTaskList(
 }
 
 /** 分页查询任务列表；page/size/prefix 与后端 SPageReq 一致 */
-export function listTasks(query: { page: number; size: number; prefix: string }): Promise<TaskListRes | null> {
-  return stream().call<TaskListRes | null>('task.list', query)
+export function listTasks(
+  query: { page: number; size: number; prefix: string },
+  signal?: AbortSignal,
+): Promise<TaskListRes | null> {
+  return stream().call<TaskListRes | null>('task.list', query, undefined, signal)
 }
 
 /** 任务详情；code 是任务的执行状态 */
-export function getTask(taskName: string): Promise<RpcValue<TaskRes>> {
-  return stream().call<RpcValue<TaskRes>>('task.get', { task: taskName })
+export function getTask(taskName: string, signal?: AbortSignal): Promise<RpcValue<TaskRes>> {
+  return stream().call<RpcValue<TaskRes>>('task.get', { task: taskName }, undefined, signal)
 }
 
 /**

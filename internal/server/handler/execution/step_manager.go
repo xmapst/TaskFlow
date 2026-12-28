@@ -9,8 +9,6 @@ import (
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/httpx"
 	"github.com/xmapst/taskflow/api/iproto"
-	"github.com/xmapst/taskflow/internal/chanrpc"
-	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/internal/storage/models"
 )
 
@@ -54,7 +52,7 @@ func (h *Handler) manageStep(ctx context.Context, taskName, stepName string, act
 	if action != "pause" && action != "resume" && action != "kill" {
 		return errors.New("unknown step control action")
 	}
-	task, err := storage.Task(taskName).Get()
+	task, err := h.store.Task(taskName).Get()
 	if err != nil {
 		slog.Error(
 			"step manager",
@@ -67,7 +65,7 @@ func (h *Handler) manageStep(ctx context.Context, taskName, stepName string, act
 	if state := task.State.OrUnknown(); state != models.StateRunning && state != models.StatePending && state != models.StatePaused {
 		return errors.New("task is no running")
 	}
-	step, err := storage.Task(taskName).Step(stepName).Get()
+	step, err := h.store.Task(taskName).Step(stepName).Get()
 	if err != nil {
 		slog.Error(
 			"step manager",
@@ -80,7 +78,7 @@ func (h *Handler) manageStep(ctx context.Context, taskName, stepName string, act
 	if state := step.State.OrUnknown(); state != models.StateRunning && state != models.StatePending && state != models.StatePaused {
 		return errors.New("step is no running")
 	}
-	return chanrpc.Submit(ctx, iproto.TaskControl{
+	return h.submit(ctx, iproto.TaskControl{
 		Name:     taskName,
 		ID:       task.ID,
 		Step:     stepName,

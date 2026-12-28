@@ -23,6 +23,7 @@ var schema = []string{
 		e_time     datetime
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_t_task_name ON t_task (name)`,
+	`CREATE INDEX IF NOT EXISTS idx_t_task_order ON t_task (created_at, id)`,
 	`CREATE INDEX IF NOT EXISTS idx_t_task_state ON t_task (state)`,
 	`CREATE INDEX IF NOT EXISTS idx_t_task_old_state ON t_task (old_state)`,
 

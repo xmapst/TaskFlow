@@ -47,12 +47,11 @@ export const useTaskListStore = create<TaskListState>((set, get) => {
   const restart = (): void => {
     stopPolling?.()
     const { page, size, prefix } = get()
-    stopPolling = startPoll(async () => {
+    stopPolling = startPoll(async (signal) => {
       try {
-        const list = await listTasks({ page, size, prefix })
-        const current = get()
-        // 条件已变（翻页等）：这一轮的结果作废，新的轮询会接手
-        if (current.page !== page || current.size !== size || current.prefix !== prefix) return true
+        const list = await listTasks({ page, size, prefix }, signal)
+        // 同参数刷新也会取消上一轮，迟到的结果和错误都不能写回。
+        if (signal.aborted) return true
         const data = normalizeTaskList(list, { page, size })
         set({
           tasks: data.tasks,
@@ -62,6 +61,7 @@ export const useTaskListStore = create<TaskListState>((set, get) => {
           connection: 'live',
         })
       } catch (reason) {
+        if (signal.aborted) return true
         set({
           loading: false,
           error: reason instanceof Error ? reason.message : '请求失败',
@@ -118,6 +118,7 @@ export const useTaskListStore = create<TaskListState>((set, get) => {
     },
 
     refetch: () => {
+      if (!stopPolling) return
       set({ loading: true, error: null })
       restart()
     },

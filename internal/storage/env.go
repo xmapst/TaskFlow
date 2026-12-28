@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"time"
@@ -34,49 +35,58 @@ func (e *EnvStore) args(extra ...any) []any {
 }
 
 func (e *EnvStore) List() models.SEnvs {
-	res, err := collect(bg, e.db, func(s scanner) (*models.SEnv, error) {
-		var env models.SEnv
-		var value sql.NullString
-		err := s.Scan(&env.Name, &value, &env.Secret)
-		env.Value = value.String
-		return &env, err
-	}, "SELECT name, value, secret FROM "+e.table+" WHERE "+e.where()+" ORDER BY id ASC", e.args()...)
+	res, err := e.Load(bg)
 	if err != nil {
 		return nil
 	}
 	return res
 }
 
+func (e *EnvStore) Load(ctx context.Context) (models.SEnvs, error) {
+	return collect(ctx, e.db, func(s scanner) (*models.SEnv, error) {
+		var env models.SEnv
+		var value sql.NullString
+		err := s.Scan(&env.Name, &value, &env.Secret)
+		env.Value = value.String
+		return &env, err
+	}, "SELECT name, value, secret FROM "+e.table+" WHERE "+e.where()+" ORDER BY id ASC", e.args()...)
+}
+
 func (e *EnvStore) Insert(envs ...*models.SEnv) error {
 	if len(envs) == 0 {
 		return nil
-	}
-	for _, env := range envs {
-		if env == nil || env.Name == "" {
-			return errors.New("name is empty")
-		}
 	}
 	return inTx(bg, e.db, func(tx *sql.Tx) error {
 		var owner uuid.UUID
 		if err := tx.QueryRowContext(bg, e.owner.query+" LIMIT 1", e.owner.args...).Scan(&owner); err != nil {
 			return err
 		}
-		stmt, err := tx.PrepareContext(bg, "INSERT INTO "+e.table+
-			" (id, created_at, updated_at, "+e.ownerColumn+", name, value, secret) VALUES (?, ?, ?, ?, ?, ?, ?)"+
-			" ON CONFLICT ("+e.ownerColumn+", name) DO UPDATE SET"+
-			" value = excluded.value, secret = excluded.secret, updated_at = excluded.updated_at")
-		if err != nil {
+		return e.insert(bg, tx, owner, envs)
+	})
+}
+
+func (e *EnvStore) insert(ctx context.Context, tx *sql.Tx, owner uuid.UUID, envs models.SEnvs) error {
+	if len(envs) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, "INSERT INTO "+e.table+
+		" (id, created_at, updated_at, "+e.ownerColumn+", name, value, secret) VALUES (?, ?, ?, ?, ?, ?, ?)"+
+		" ON CONFLICT ("+e.ownerColumn+", name) DO UPDATE SET"+
+		" value = excluded.value, secret = excluded.secret, updated_at = excluded.updated_at")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	now := time.Now()
+	for _, env := range envs {
+		if env == nil || env.Name == "" {
+			return errors.New("name is empty")
+		}
+		if _, err = stmt.ExecContext(ctx, uuid.NewV7(), now, now, owner, env.Name, env.Value, env.Secret); err != nil {
 			return err
 		}
-		defer stmt.Close()
-		now := time.Now()
-		for _, env := range envs {
-			if _, err = stmt.ExecContext(bg, uuid.NewV7(), now, now, owner, env.Name, env.Value, env.Secret); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (e *EnvStore) Update(env *models.SEnv) error {

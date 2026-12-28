@@ -19,6 +19,7 @@ import (
 	"github.com/xmapst/taskflow/internal/server/handler/workspace"
 	"github.com/xmapst/taskflow/internal/server/middleware"
 	"github.com/xmapst/taskflow/internal/server/rpc"
+	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/pkg/utility"
 )
 
@@ -42,7 +43,7 @@ func (p *Server) newHandler() (http.Handler, error) {
 		mux:        http.NewServeMux(),
 		events:     &event.Handler{},
 		systems:    &system.Handler{},
-		tasks:      &execution.Handler{},
+		tasks:      execution.NewHandler(storage.Default()),
 		workspaces: &workspace.Handler{WorkspaceDir: config.App.WorkspaceDir()},
 		terminals:  &terminal.Handler{ReplayDir: config.App.ReplayDir()},
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -427,7 +428,7 @@ func (c *sContainerRunner) Run(ctx context.Context) (exit api.ExecCode, err erro
 			c.storage.Log().Write(line)
 		}
 	}}
-	defer out.Flush()
+	defer out.Close()
 	// What the daemon calls "linux" is the Unix layout; logs use that name.
 	label := "linux"
 	if containerOS == container.OSWindows {
@@ -437,7 +438,7 @@ func (c *sContainerRunner) Run(ctx context.Context) (exit api.ExecCode, err erro
 	spec.Stdout, spec.Stderr = out, out
 	c.storage.Log().Writef("[%s] run %s (%s) as %s", c.backend.Name(), c.image, label, spec.Name)
 	res, err := c.backend.Run(runCtx, spec)
-	out.Flush()
+	out.Close()
 
 	if runCtx.Err() != nil {
 		if errors.Is(context.Cause(runCtx), api.ErrExecTimeOut) {
@@ -470,14 +471,18 @@ func (c *sContainerRunner) Clear() error {
 // lineWriter turns a byte stream into log lines. It is safe for concurrent use
 // so stdout and stderr can share it and keep their relative order.
 type lineWriter struct {
-	mu  sync.Mutex
-	buf []byte
-	log func(contents ...string)
+	mu     sync.Mutex
+	buf    []byte
+	log    func(contents ...string)
+	closed bool
 }
 
 func (w *lineWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
 	w.buf = append(w.buf, p...)
 	for {
 		i := bytes.IndexByte(w.buf, '\n')
@@ -490,12 +495,17 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Flush emits a trailing partial line.
-func (w *lineWriter) Flush() {
+// Close flushes a trailing partial line and prevents any further log writes.
+// On cancellation or a drain timeout the backend's copy can still be unwinding.
+func (w *lineWriter) Close() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.buf) > 0 {
-		w.log(strings.TrimRight(string(w.buf), "\r\n"))
+	if w.closed {
+		return
+	}
+	w.closed = true
+	if buf := w.buf; len(buf) > 0 {
 		w.buf = nil
+		w.log(strings.TrimRight(string(buf), "\r\n"))
 	}
 }

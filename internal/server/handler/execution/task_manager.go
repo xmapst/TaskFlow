@@ -9,8 +9,6 @@ import (
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/httpx"
 	"github.com/xmapst/taskflow/api/iproto"
-	"github.com/xmapst/taskflow/internal/chanrpc"
-	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/internal/storage/models"
 )
 
@@ -48,7 +46,7 @@ func (h *Handler) manageTask(ctx context.Context, taskName string, action string
 	if action != "pause" && action != "resume" && action != "kill" {
 		return errors.New("unknown task control action")
 	}
-	task, err := storage.Task(taskName).Get()
+	task, err := h.store.Task(taskName).Get()
 	if err != nil {
 		slog.Error(
 			"task manager",
@@ -60,7 +58,7 @@ func (h *Handler) manageTask(ctx context.Context, taskName string, action string
 	if state := task.State.OrUnknown(); state != models.StateRunning && state != models.StatePending && state != models.StatePaused {
 		return errors.New("task is no running")
 	}
-	return chanrpc.Submit(ctx, iproto.TaskControl{
+	return h.submit(ctx, iproto.TaskControl{
 		Name:     taskName,
 		ID:       task.ID,
 		Action:   action,

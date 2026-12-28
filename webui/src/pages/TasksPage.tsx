@@ -21,7 +21,7 @@ import {
 } from '@arco-design/web-react'
 import type { ManageAction, TaskRes } from '@/types/api'
 import { computeTaskStats, useTaskListStoreBinding } from './TasksPage.hooks'
-import { availableActions, ACTION_META } from '@/constants/state'
+import { availableActions, ACTION_META, isTerminalState } from '@/constants/state'
 import { deleteTask, dumpTask, manageTask } from '@/api/task'
 import { useAsyncAction } from '@/hooks/useAsyncAction'
 import { displayTime, downloadText, elapsedBetween, splitStateMessage } from '@/utils/format'
@@ -97,6 +97,7 @@ export function TasksPage(): JSX.Element {
   const renderActions = useCallback(
     (task: TaskRes): JSX.Element => {
       const actions = availableActions(task.state)
+      const canDelete = isTerminalState(task.state)
       return (
         <Dropdown
           trigger="click"
@@ -125,7 +126,7 @@ export function TasksPage(): JSX.Element {
               ))}
               <Menu.Item key="workspace">工作目录</Menu.Item>
               <Menu.Item key="dump">导出配置</Menu.Item>
-              <Menu.Item key="delete" className="task-menu__danger">
+              <Menu.Item key="delete" disabled={!canDelete} className={canDelete ? 'task-menu__danger' : ''}>
                 删除任务
               </Menu.Item>
             </Menu>

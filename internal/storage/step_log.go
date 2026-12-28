@@ -1,14 +1,16 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 	"uuid"
 
+	"github.com/xmapst/taskflow/api"
+	"github.com/xmapst/taskflow/api/iproto"
 	"github.com/xmapst/taskflow/internal/storage/models"
 )
 
@@ -16,8 +18,6 @@ import (
 type LogStore struct {
 	db    *sql.DB
 	owner ref // the step's id
-
-	lock sync.Mutex
 }
 
 // List returns the step's log lines in line order. With latestLine set it
@@ -48,25 +48,55 @@ func (l *LogStore) List(latestLine *int64) models.SStepLogs {
 	return res
 }
 
+// Output returns the visible lines after offset, or the full snapshot if nil.
+// Filter attempt boundaries before limiting so a page of retries cannot hide
+// later output from clients that advance by the last visible line.
+func (l *LogStore) Output(ctx context.Context, offset *int64) (iproto.SStepLogsRes, bool, error) {
+	const pageSize = 500
+	query := `SELECT timestamp, line, COALESCE(content, '')
+		FROM t_step_log WHERE step_id IN ` + l.owner.in() + ` AND (content IS NULL OR content NOT IN (?, ?))`
+	args := append([]any(nil), l.owner.args...)
+	args = append(args, api.ExecConsoleStart, api.ExecConsoleDone)
+	if offset != nil {
+		query += " AND line > ?"
+		args = append(args, *offset)
+	}
+	query += " ORDER BY line ASC"
+	if offset != nil {
+		query += " LIMIT ?"
+		args = append(args, pageSize+1)
+	}
+	lines, err := collect(ctx, l.db, func(s scanner) (*iproto.SStepLogRes, error) {
+		var row iproto.SStepLogRes
+		return &row, s.Scan(&row.Timestamp, &row.Line, &row.Content)
+	}, query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	if offset != nil && len(lines) > pageSize {
+		return lines[:pageSize], true, nil
+	}
+	return lines, false, nil
+}
+
 func (l *LogStore) Insert(log *models.SStepLog) error {
-	l.lock.Lock()
-	defer l.lock.Unlock()
-	return inTx(bg, l.db, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(bg, l.owner.query+" LIMIT 1", l.owner.args...).Scan(&log.StepID); err != nil {
-			return err
-		}
-		var count int64
-		if err := tx.QueryRowContext(bg, "SELECT COUNT(*) FROM t_step_log WHERE step_id = ?", log.StepID).Scan(&count); err != nil {
-			return err
-		}
-		now := time.Now()
-		log.ID, log.CreatedAt, log.UpdatedAt = uuid.NewV7(), now, now
-		log.Line = &count
-		_, err := tx.ExecContext(bg, `INSERT INTO t_step_log
-			(id, created_at, updated_at, step_id, timestamp, line, content) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			log.ID, log.CreatedAt, log.UpdatedAt, log.StepID, log.Timestamp, count, log.Content)
+	// Resolve the owning step, find its tail, and append in one write
+	// statement. This serializes line allocation across all connections.
+	id, now := uuid.NewV7(), time.Now()
+	query := `INSERT INTO t_step_log (id, created_at, updated_at, step_id, timestamp, line, content)
+		SELECT ?, ?, ?, owner.id, ?,
+			COALESCE((SELECT MAX(line) FROM t_step_log WHERE step_id = owner.id), -1) + 1, ?
+		FROM (` + l.owner.query + ` LIMIT 1) AS owner
+		RETURNING step_id, line`
+	args := append([]any{id, now, now, log.Timestamp, log.Content}, l.owner.args...)
+	var stepID uuid.UUID
+	var line int64
+	if err := l.db.QueryRowContext(bg, query, args...).Scan(&stepID, &line); err != nil {
 		return err
-	})
+	}
+	log.ID, log.CreatedAt, log.UpdatedAt = id, now, now
+	log.StepID, log.Line = stepID, &line
+	return nil
 }
 
 func (l *LogStore) Write(contents ...string) {

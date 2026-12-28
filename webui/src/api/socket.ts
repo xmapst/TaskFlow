@@ -53,7 +53,7 @@ export interface StreamHandlers<T = unknown> {
   onDone?: () => void
   /** 服务端确认订阅成功 */
   onOpen?: () => void
-  /** 连接断开，即将重连 */
+  /** 连接断开或订阅握手超时，即将重订阅 */
   onClose?: () => void
 }
 
@@ -70,7 +70,7 @@ interface Subscriber {
   params?: unknown
   handlers: StreamHandlers
   /** 当前这条连接上是否已发出 subscribe；断线后复位，重连时补发 */
-  requestID?: string
+  request?: { id: string; timer: number }
   watch?: { id: string }
 }
 
@@ -80,7 +80,7 @@ interface PendingCall {
   sent: boolean
   resolve: (value: unknown) => void
   reject: (error: Error) => void
-  timer: number
+  cleanup: () => void
 }
 
 export class StreamClient {
@@ -171,21 +171,37 @@ export class StreamClient {
    *        像调整工作池这种缩容要等退役 worker 跑完当前任务的调用，
    *        固定 30 秒会在服务端仍在执行时先行失败。
    */
-  call<T = unknown>(method: string, params?: unknown, timeout = CALL_TIMEOUT): Promise<T> {
+  call<T = unknown>(
+    method: string,
+    params?: unknown,
+    timeout = CALL_TIMEOUT,
+    signal?: AbortSignal,
+  ): Promise<T> {
     const id = this.nextID('c')
     return new Promise<T>((resolve, reject) => {
+      signal?.throwIfAborted()
+      // 移除等待发送或等待响应的本地调用，已发出的请求返回后会被忽略。
+      const abort = (): void => {
+        this.settle(id, call)
+        reject(signal?.reason)
+      }
       const timer = timeout > NO_TIMEOUT ? window.setTimeout(() => {
-        this.calls.delete(id)
+        this.settle(id, call)
         reject(new Error('请求超时，请检查网络后重试'))
       }, timeout) : NO_TIMEOUT
-      this.calls.set(id, {
+      const call: PendingCall = {
         method,
         params,
         sent: false,
         resolve: resolve as (value: unknown) => void,
         reject,
-        timer,
-      })
+        cleanup: () => {
+          window.clearTimeout(timer)
+          signal?.removeEventListener('abort', abort)
+        },
+      }
+      this.calls.set(id, call)
+      signal?.addEventListener('abort', abort)
       this.ensure()
       this.flush()
     })
@@ -309,9 +325,16 @@ export class StreamClient {
   private flush(): void {
     if (!this.isOpen) return
     for (const sub of this.subscribers.values()) {
-      if (sub.requestID || sub.watch) continue
+      if (sub.request || sub.watch) continue
       const id = this.nextID('w')
-      sub.requestID = id
+      // 单个订阅握手超时时只重订这个主题，保留同一连接上的终端与其他调用。
+      const timer = window.setTimeout(() => {
+        if (sub.request?.id !== id) return
+        this.cancelWatchRequest(sub)
+        sub.handlers.onClose?.()
+        this.flush()
+      }, CALL_TIMEOUT)
+      sub.request = { id, timer }
       this.watchRequests.set(id, sub)
       this.send({ id, method: sub.topic, params: sub.params })
     }
@@ -331,8 +354,15 @@ export class StreamClient {
     return this.socket?.readyState === WebSocket.OPEN
   }
 
+  private cancelWatchRequest(sub: Subscriber): void {
+    if (!sub.request) return
+    window.clearTimeout(sub.request.timer)
+    this.watchRequests.delete(sub.request.id)
+    delete sub.request
+  }
+
   private unwatch(sub: Subscriber): void {
-    delete sub.requestID
+    this.cancelWatchRequest(sub)
     const watch = sub.watch
     delete sub.watch
     if (watch) this.notify('rpc.unsubscribe', { subscription: watch.id })
@@ -345,15 +375,15 @@ export class StreamClient {
       return
     }
     if (typeof frame.id !== 'string') return
-    const sub = this.watchRequests.get(frame.id)
-    if (sub) {
-      this.watchRequests.delete(frame.id)
+    if (frame.id.startsWith('w')) {
+      const sub = this.watchRequests.get(frame.id)
       const subscription = (frame.result as { subscription?: string } | undefined)?.subscription
-      if (sub.requestID !== frame.id) {
+      if (!sub) {
+        // 超时、取消或换参后的迟到回包仍需释放服务端分配的句柄。
         if (subscription) this.notify('rpc.unsubscribe', { subscription })
         return
       }
-      delete sub.requestID
+      this.cancelWatchRequest(sub)
       if (frame.error || !subscription) {
         this.subscribers.delete(sub.id)
         sub.handlers.onError?.(frame.error?.message || '订阅失败')
@@ -400,7 +430,7 @@ export class StreamClient {
   }
 
   private settle(id: string, call: PendingCall): void {
-    window.clearTimeout(call.timer)
+    call.cleanup()
     this.calls.delete(id)
   }
 
@@ -410,9 +440,8 @@ export class StreamClient {
       this.settle(id, call)
       call.reject(new Error('实时连接中断，请重试'))
     }
-    this.watchRequests.clear()
     for (const sub of this.subscribers.values()) {
-      delete sub.requestID
+      this.cancelWatchRequest(sub)
       delete sub.watch
       sub.handlers.onClose?.()
     }

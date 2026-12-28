@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,11 +10,20 @@ import (
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/iproto"
 	"github.com/xmapst/taskflow/api/wsrpc"
+	"github.com/xmapst/taskflow/internal/chanrpc"
+	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/internal/storage/models"
 )
 
 // Handler implements task and step operations.
-type Handler struct{}
+type Handler struct {
+	store  *storage.Store
+	submit func(context.Context, any) error
+}
+
+func NewHandler(store *storage.Store) *Handler {
+	return &Handler{store: store, submit: chanrpc.Submit}
+}
 
 func (h *Handler) RegisterRPC(router *wsrpc.Router) error {
 	for _, route := range []struct {
@@ -43,7 +53,7 @@ func (h *Handler) rpcListTasks(ctx *wsrpc.Context) (any, error) {
 	if err := ctx.Bind(&req); err != nil {
 		return nil, err
 	}
-	return h.listTasks(&req), nil
+	return h.listTasks(ctx, &req)
 }
 
 func (h *Handler) rpcGetTask(ctx *wsrpc.Context) (any, error) {
@@ -51,7 +61,7 @@ func (h *Handler) rpcGetTask(ctx *wsrpc.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return api.NewResult(h.queryTask(target.Task)), nil
+	return api.NewResult(h.queryTask(ctx, target.Task)), nil
 }
 
 func (h *Handler) rpcListSteps(ctx *wsrpc.Context) (any, error) {
@@ -59,7 +69,11 @@ func (h *Handler) rpcListSteps(ctx *wsrpc.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return api.NewResult(h.querySteps(target.Task)), nil
+	code, list, err := h.querySteps(ctx, target.Task)
+	if list == nil {
+		return api.NewResult[any](code, nil, err), nil
+	}
+	return api.NewResult(code, list, err), nil
 }
 
 func (h *Handler) rpcGetStep(ctx *wsrpc.Context) (any, error) {
@@ -67,7 +81,7 @@ func (h *Handler) rpcGetStep(ctx *wsrpc.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return api.NewResult(h.queryStep(target.Task, target.Step)), nil
+	return api.NewResult(h.queryStep(ctx, target.Task, target.Step)), nil
 }
 
 func (h *Handler) rpcStepLog(ctx *wsrpc.Context) (any, error) {
@@ -78,7 +92,7 @@ func (h *Handler) rpcStepLog(ctx *wsrpc.Context) (any, error) {
 	if target.Offset != nil && *target.Offset < -1 {
 		return nil, wsrpc.InvalidParamsError(errors.New("offset must not be less than -1"))
 	}
-	return api.NewResult(h.readStepLog(target.Task, target.Step, target.Offset)), nil
+	return h.readStepLog(ctx, target.Task, target.Step, target.Offset)
 }
 
 func (h *Handler) rpcTarget(ctx *wsrpc.Context, requireStep bool) (streamTarget, error) {
@@ -114,7 +128,7 @@ func (h *Handler) convertState(state models.State) api.Code {
 	}
 }
 
-func (h *Handler) generateStateMessage(baseMessage string, groups map[models.State][]string) string {
+func (h *Handler) generateStateMessage(baseMessage string, groups map[models.State]int64) string {
 	var keys []models.State
 	for k := range groups {
 		keys = append(keys, k)
@@ -126,7 +140,7 @@ func (h *Handler) generateStateMessage(baseMessage string, groups map[models.Sta
 		messages = append(messages, baseMessage)
 	}
 	for _, key := range keys {
-		count := len(groups[key])
+		count := groups[key]
 		messages = append(messages, fmt.Sprintf("%d %s", count, models.StateMap[key]))
 	}
 	return strings.Join(messages, "; ")

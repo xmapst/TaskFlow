@@ -102,3 +102,10 @@ func (c *Client) ManageStep(ctx context.Context, task, step string, action Actio
 func (c *Client) StepLog(ctx context.Context, task, step string, offset *int64) (*api.Response[iproto.SStepLogsRes], error) {
 	return c.rpc[*api.Response[iproto.SStepLogsRes]](ctx, api.RPCMethodStepLog, target{Task: task, Step: step, Offset: offset})
 }
+
+// StepLogPage reads up to 500 lines after offset (-1 for the first page).
+// Use NextOffset for the next call and stop when Done is true. On older
+// servers both fields are nil and the StepLog polling rules apply.
+func (c *Client) StepLogPage(ctx context.Context, task, step string, offset int64) (*iproto.SStepLogPageRes, error) {
+	return c.rpc[*iproto.SStepLogPageRes](ctx, api.RPCMethodStepLog, target{Task: task, Step: step, Offset: &offset})
+}

@@ -761,6 +761,10 @@ func (s *Stream) watch[T any](ctx context.Context, topic string, params any, tra
 type Event struct {
 	// Seq is the position in the event stream; a jump means events were dropped.
 	Seq uint64 `json:"seq"`
+	// Epoch identifies the server process. Gap means history was truncated
+	// or the server restarted. Refresh task state if completeness matters.
+	Epoch string `json:"epoch,omitempty"`
+	Gap   bool   `json:"gap,omitzero"`
 	// Kind says what happened.
 	Kind iproto.EventKind `json:"kind"`
 	// Task is the task the event is about.
@@ -783,7 +787,11 @@ func (s *Stream) WatchEvents(ctx context.Context, since uint64) (*Feed[Event], e
 		if json.Unmarshal(f.Data, &e) != nil {
 			return
 		}
-		raw, _ := s.rawParams(map[string]uint64{"since": e.Seq})
+		cursor := map[string]any{"since": e.Seq}
+		if e.Epoch != "" {
+			cursor["epoch"] = e.Epoch
+		}
+		raw, _ := s.rawParams(cursor)
 		sub.mu.Lock()
 		sub.params = raw
 		sub.mu.Unlock()
@@ -877,6 +885,11 @@ func (s *Stream) GetStep(ctx context.Context, task, step string) (*api.Response[
 // StepLog reads the step output; see Client.StepLog for the offset semantics.
 func (s *Stream) StepLog(ctx context.Context, task, step string, offset *int64) (*api.Response[iproto.SStepLogsRes], error) {
 	return s.rpc[*api.Response[iproto.SStepLogsRes]](ctx, api.RPCMethodStepLog, target{Task: task, Step: step, Offset: offset})
+}
+
+// StepLogPage reads one page of step output; see Client.StepLogPage.
+func (s *Stream) StepLogPage(ctx context.Context, task, step string, offset int64) (*iproto.SStepLogPageRes, error) {
+	return s.rpc[*iproto.SStepLogPageRes](ctx, api.RPCMethodStepLog, target{Task: task, Step: step, Offset: &offset})
 }
 
 // System returns the worker pool size and the host resource metrics.

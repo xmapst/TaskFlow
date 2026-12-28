@@ -17,13 +17,11 @@ import (
 	"uuid"
 
 	"github.com/xmapst/xdag"
-	"go.uber.org/multierr"
 	"sigs.k8s.io/yaml"
 
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/httpx"
 	"github.com/xmapst/taskflow/api/iproto"
-	"github.com/xmapst/taskflow/internal/chanrpc"
 	"github.com/xmapst/taskflow/internal/config"
 	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/internal/storage/models"
@@ -113,65 +111,12 @@ func (h *Handler) createTask(ctx context.Context, task *iproto.STaskReq, maxTime
 		return "", err
 	}
 
-	// Validate and normalize every step before replacing any persisted history.
+	// Validate the entire graph before opening the write transaction.
 	if err = h.normalizeTaskSteps(task); err != nil {
 		return "", err
 	}
 
-	var db = storage.Task(name)
-	state, err := db.State()
-	if err != nil {
-		slog.Error(
-			"task state",
-			slog.String("task", name),
-			slog.Any("error", err),
-		)
-		return "", err
-	}
-	if state != models.StateStopped && state != models.StateSkipped && state != models.StateUnknown && state != models.StateFailed {
-		return "", errors.New("task is running")
-	}
-
-	// Do not replace a task unless its previous data has been cleared.
-	if err = db.ClearAll(); err != nil {
-		return "", fmt.Errorf("clear previous task data: %w", err)
-	}
-
-	defer func() {
-		if err != nil {
-			// Preserve both the creation failure and any rollback failure.
-			err = errors.Join(err, db.ClearAll())
-		}
-	}()
-
-	if err = h.saveTask(name, task); err != nil {
-		slog.Error(
-			"task save",
-			slog.String("task", name),
-			slog.Any("error", err),
-		)
-		return "", err
-	}
-
-	if err = h.saveSteps(db, task.Step); err != nil {
-		return "", err
-	}
-	row, err := db.Get()
-	if err != nil {
-		return "", err
-	}
-	if err = chanrpc.Submit(ctx, iproto.TaskSubmission{
-		Name: row.Name,
-		ID:   row.ID,
-	}); err != nil {
-		return "", err
-	}
-	return
-}
-
-func (h *Handler) saveTask(name string, task *iproto.STaskReq) error {
-	// save task
-	err := storage.TaskCreate(&models.STask{
+	row := &models.STask{
 		Name:     name,
 		Workdir:  task.Workdir,
 		Timeout:  task.Timeout,
@@ -179,109 +124,40 @@ func (h *Handler) saveTask(name string, task *iproto.STaskReq) error {
 		Message:  "the task is waiting to be scheduled for execution",
 		State:    new(models.StatePending),
 		OldState: new(models.StatePending),
-	})
-	if err != nil {
-		slog.Error(
-			"task save",
-			slog.String("task", name),
-			slog.Any("error", err),
-		)
-		return fmt.Errorf("save task error: %s", err)
 	}
-
-	var envs models.SEnvs
-	for _, env := range task.Env {
-		envs = append(envs, &models.SEnv{
-			Name:   env.Name,
-			Value:  env.Value,
-			Secret: env.Secret,
-		})
+	steps := make([]storage.StepDefinition, 0, len(task.Step))
+	for _, step := range task.Step {
+		data := &models.SStep{
+			Name:        step.Name,
+			Desc:        step.Desc,
+			Kind:        step.Kind,
+			Options:     models.JSON(step.Options),
+			Content:     step.Content,
+			Timeout:     step.Timeout,
+			Routing:     models.NewJSONType(step.Routing),
+			RetryPolicy: models.NewJSONType(step.RetryPolicy),
+			Message:     "the step is waiting to be scheduled for execution",
+			State:       new(models.StatePending),
+			OldState:    new(models.StatePending),
+		}
+		steps = append(steps, storage.StepDefinition{Step: data, Env: envRows(step.Env)})
 	}
-	if err = storage.Task(name).Env().Insert(envs...); err != nil {
-		slog.Error(
-			"task save envs",
-			slog.String("task", name),
-			slog.Any("error", err),
-		)
-		return fmt.Errorf("save task env error: %s", err)
+	db := h.store
+	if err := db.SaveSubmission(ctx, row, envRows(task.Env), steps); err != nil {
+		return "", fmt.Errorf("save task: %w", err)
 	}
-	return nil
+	if err := h.submit(ctx, iproto.TaskSubmission{Name: name, ID: row.ID}); err != nil {
+		return "", errors.Join(err, db.Task(name).DiscardSubmission(row.ID))
+	}
+	return name, nil
 }
 
-func (h *Handler) saveSteps(db *storage.TaskStore, steps iproto.SStepsReq) (err error) {
-	for _, step := range steps {
-		if _err := h.saveStep(db.Name(), step); _err != nil {
-			slog.Error(
-				"task create step",
-				slog.String("task", db.Name()),
-				slog.String("step", step.Name),
-				slog.Any("error", _err),
-			)
-			err = multierr.Append(err, fmt.Errorf("save step error: %s", _err))
-		}
+func envRows(envs iproto.SEnvs) models.SEnvs {
+	rows := make(models.SEnvs, 0, len(envs))
+	for _, env := range envs {
+		rows = append(rows, &models.SEnv{Name: env.Name, Value: env.Value, Secret: env.Secret})
 	}
-	if err != nil {
-		slog.Error(
-			"task create",
-			slog.String("task", db.Name()),
-			slog.Any("error", err),
-		)
-		return err
-	}
-	return nil
-}
-
-func (h *Handler) saveStep(taskName string, step *iproto.SStepReq) (err error) {
-	taskStorage := storage.Task(taskName)
-	data := &models.SStep{
-		Name:     step.Name,
-		Desc:     step.Desc,
-		Kind:     step.Kind,
-		Options:  models.JSON(step.Options),
-		Content:  step.Content,
-		Timeout:  step.Timeout,
-		Message:  "the step is waiting to be scheduled for execution",
-		Code:     new(api.ExecCode(0)),
-		State:    new(models.StatePending),
-		OldState: new(models.StatePending),
-	}
-	data.Routing = models.NewJSONType(step.Routing)
-	data.RetryPolicy = models.NewJSONType(step.RetryPolicy)
-	err = taskStorage.StepCreate(data)
-	if err != nil {
-		slog.Error(
-			"step save",
-			slog.String("task", taskName),
-			slog.String("step", step.Name),
-			slog.Any("error", err),
-		)
-		return fmt.Errorf("save step error: %s", err)
-	}
-	stepStorage := taskStorage.StepFor(data)
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, stepStorage.ClearAll())
-		}
-	}()
-	// save step env
-	var envs models.SEnvs
-	for _, env := range step.Env {
-		envs = append(envs, &models.SEnv{
-			Name:   env.Name,
-			Value:  env.Value,
-			Secret: env.Secret,
-		})
-	}
-	if err = stepStorage.Env().Insert(envs...); err != nil {
-		slog.Error(
-			"step save envs",
-			slog.String("task", taskName),
-			slog.String("step", step.Name),
-			slog.Any("error", err),
-		)
-		return fmt.Errorf("save step env error: %s", err)
-	}
-	return
+	return rows
 }
 
 func (h *Handler) normalizeTaskFields(task *iproto.STaskReq, maxTimeout time.Duration) (name string, err error) {
@@ -418,7 +294,7 @@ func (h *Handler) checkUniqueStepNames(steps iproto.SStepsReq) error {
 	return fmt.Errorf("%v", errs)
 }
 
-// validateStepDependencies rejects invalid graphs before task history is replaced.
+// validateStepDependencies rejects invalid graphs before the submission is saved.
 func (h *Handler) validateStepDependencies(steps iproto.SStepsReq) error {
 	indegree := make(map[string]int, len(steps))
 	dependents := make(map[string][]string, len(steps))

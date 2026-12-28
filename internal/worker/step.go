@@ -22,9 +22,11 @@ import (
 type sStep struct {
 	owner      *sTask
 	lastResult *models.SStepUpdate
-	// terminal records that the step's final state was already announced by
-	// Execute; guarded by owner.mu.
-	terminal bool
+
+	// These attempt and persistence flags are all guarded by owner.mu.
+	running  bool // runner and its output are still active
+	finished bool // no more attempts should start
+	terminal bool // final state has been saved and announced
 
 	retryPolicy *iproto.SRetryPolicy
 	routing     *iproto.SStepRouting
@@ -40,8 +42,6 @@ type sStep struct {
 func (s *sStep) Name() string {
 	return s.stepName
 }
-
-func (s *sStep) managerKey() string { return stepManagerKey(s.taskName, s.stepName) }
 
 // signal forwards an external signal to the running attempt, if any.
 func (s *sStep) signal(sig runner.Signal) bool {
@@ -74,9 +74,13 @@ func (s *sStep) willRetry(ctx context.Context, attempt int64, err error) bool {
 		ctx.Err() != nil || err == nil {
 		return false
 	}
-	return !errors.Is(err, xdag.ErrNonRetryable) &&
-		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
-		!errors.Is(err, xdag.ErrTaskCanceled) && !errors.Is(err, xdag.ErrRunCanceled)
+	if !errors.Is(err, xdag.ErrNonRetryable) {
+		return true
+	}
+	// xdag retains the previous failure if a later attempt is interrupted.
+	return attempt > 1 && (errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, xdag.ErrTaskCanceled) ||
+		errors.Is(err, xdag.ErrRunCanceled))
 }
 
 func (s *sStep) PreExecution(ctx context.Context, attempt int64, input xdag.Input) {
@@ -91,9 +95,6 @@ func (s *sStep) PreExecution(ctx context.Context, attempt int64, input xdag.Inpu
 }
 
 func (s *sStep) Execute(ctx context.Context, attempt int64, _ xdag.Input) (output xdag.Output, err error) {
-	if err := ctx.Err(); err != nil {
-		return xdag.Output{}, err
-	}
 	slog.Info(
 		"operation status",
 		slog.String("task", s.taskName),
@@ -101,24 +102,11 @@ func (s *sStep) Execute(ctx context.Context, attempt int64, _ xdag.Input) (outpu
 		slog.String("workspace", s.workspace),
 		slog.String("phase", "Execute"),
 	)
-	event.Send(iproto.EventExecute, s.taskName, s.stepName, "")
-	if err = s.stg.Update(&models.SStepUpdate{
-		State:    new(models.StateRunning),
-		OldState: new(models.StatePending),
-		Message:  "step is running",
-		STime:    new(time.Now()),
-	}); err != nil {
-		slog.Error(
-			"operation failed",
-			slog.String("task", s.taskName),
-			slog.String("step", s.stepName),
-			slog.Any("error", err),
-		)
-		event.Send(iproto.EventError, s.taskName, s.stepName, err.Error())
+	if err = s.beginAttempt(ctx); err != nil {
 		return xdag.Output{}, err
 	}
 
-	var res = new(models.SStepUpdate)
+	res := new(models.SStepUpdate)
 	defer func() {
 		if _err := recover(); _err != nil {
 			stack := string(debug.Stack())
@@ -132,45 +120,7 @@ func (s *sStep) Execute(ctx context.Context, attempt int64, _ xdag.Input) (outpu
 			res.Code = new(api.ExecCodeSystemErr)
 			res.Message = err.Error()
 		}
-		if ctx.Err() != nil {
-			err = ctx.Err()
-			res.State = new(models.StateFailed)
-			res.Code = new(api.ExecCodeKilled)
-			res.Message = "step has been canceled"
-			if errors.Is(context.Cause(ctx), api.ErrExecTimeOut) {
-				res.Code = new(api.ExecCodeTimeout)
-				res.Message = api.ErrExecTimeOut.Error()
-			}
-		}
-		res.ETime = new(time.Now())
-		res.OldState = new(models.StateRunning)
-		if s.owner != nil {
-			s.owner.mu.Lock()
-			defer s.owner.mu.Unlock()
-			s.lastResult = res
-		}
-		update := res
-		if s.willRetry(ctx, attempt, err) {
-			update = &models.SStepUpdate{
-				State:    new(models.StatePending),
-				OldState: new(models.StateRunning),
-				Message:  fmt.Sprintf("attempt %d failed; waiting to retry: %s", attempt, res.Message),
-			}
-			if s.owner != nil && s.owner.pauses[s.stepName] {
-				update.State = new(models.StatePaused)
-				update.OldState = new(models.StatePending)
-			}
-		}
-		// 只有终态事件才算已经对外宣布；等待重试的那次不算，
-		// 之后被取消时仍需由 finalizeSteps 补发终态事件。
-		s.terminal = update == res
-		if _err := s.stg.Update(update); _err != nil {
-			slog.Error(
-				"operation failed",
-				slog.Any("error", _err),
-			)
-		}
-		event.Send(completionKind(update), s.taskName, s.stepName, update.Message)
+		err = s.finishAttempt(ctx, attempt, res, err)
 	}()
 
 	s.stg.Log().Write(api.ExecConsoleStart)
@@ -186,6 +136,88 @@ func (s *sStep) Execute(ctx context.Context, attempt int64, _ xdag.Input) (outpu
 		}
 	}
 	return output, nil
+}
+
+func (s *sStep) beginAttempt(ctx context.Context) error {
+	s.owner.mu.Lock()
+	defer s.owner.mu.Unlock()
+	if err := s.attemptCancellation(ctx); err != nil {
+		return err
+	}
+	update := &models.SStepUpdate{
+		State:    new(models.StateRunning),
+		OldState: new(models.StatePending),
+		Message:  "step is running",
+		STime:    new(time.Now()),
+	}
+	// The scheduler may have admitted the attempt just before the pause.
+	// Keep its status paused and resume to running if the attempt is still live.
+	if s.owner.pauses[s.stepName] {
+		update.State = new(models.StatePaused)
+		update.OldState = new(models.StateRunning)
+		update.Message = "has been paused"
+	}
+	if err := s.stg.Update(update); err != nil {
+		s.lastResult = &models.SStepUpdate{
+			State: new(models.StateFailed), Code: new(api.ExecCodeSystemErr),
+			ETime: new(time.Now()), Message: err.Error(),
+		}
+		event.Send(iproto.EventError, s.taskName, s.stepName, err.Error())
+		return err
+	}
+	s.running = true
+	event.Send(iproto.EventExecute, s.taskName, s.stepName, "")
+	return nil
+}
+
+// attemptCancellation runs under owner.mu, including the gap between a
+// whole-task stop request and the scheduler canceling its contexts.
+func (s *sStep) attemptCancellation(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.owner.closed || s.finished {
+		return errors.Join(xdag.ErrRunCanceled, api.ErrExecKilled)
+	}
+	return nil
+}
+
+func (s *sStep) finishAttempt(ctx context.Context, attempt int64, res *models.SStepUpdate, err error) error {
+	s.owner.mu.Lock()
+	defer s.owner.mu.Unlock()
+	s.running = false
+	cancelErr := s.attemptCancellation(ctx)
+	if cancelErr != nil {
+		err = cancelErr
+	}
+	res.ETime = new(time.Now())
+	res.OldState = new(models.StateRunning)
+	paused := s.owner.pauses[s.stepName]
+	if paused {
+		res.OldState = new(models.StatePaused)
+	}
+	s.lastResult = res
+	if cancelErr != nil || !s.willRetry(ctx, attempt, err) {
+		s.finished = true
+		return err
+	}
+	update := &models.SStepUpdate{
+		State:    new(models.StatePending),
+		OldState: new(models.StateRunning),
+		Message:  fmt.Sprintf("attempt %d failed; waiting to retry: %s", attempt, res.Message),
+	}
+	if paused {
+		update.State = new(models.StatePaused)
+		update.OldState = new(models.StatePending)
+	}
+	if updateErr := s.stg.Update(update); updateErr != nil {
+		event.Send(iproto.EventError, s.taskName, s.stepName, updateErr.Error())
+		slog.Error("persist step retry", slog.String("task", s.taskName),
+			slog.String("step", s.stepName), slog.Any("error", updateErr))
+		return err
+	}
+	event.Send(iproto.EventRetry, s.taskName, s.stepName, update.Message)
+	return err
 }
 
 // run creates the runner, executes it and records the outcome in res.

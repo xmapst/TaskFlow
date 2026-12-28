@@ -115,15 +115,14 @@ func (d *Store) FixDatabase() error {
 	marks := placeholders(len(interrupted))
 	now := time.Now()
 	return d.inTx(bg, func(tx *sql.Tx) error {
-		args := []any{models.StateFailed, api.ExecCodeSystemErr, message, now}
-		args = append(args, interrupted...)
-		args = append(args, models.StateRunning, models.StatePaused)
-		if _, err := tx.ExecContext(bg, `UPDATE t_step SET state = ?, code = ?, message = ?, updated_at = ?
-			WHERE task_id IN (SELECT id FROM t_task WHERE state IN (`+marks+`)) AND state IN (?, ?)`, args...); err != nil {
+		// Older releases could leave pending steps under an already failed parent.
+		args := append([]any{models.StateFailed, api.ExecCodeSystemErr, message, now, now}, interrupted...)
+		if _, err := tx.ExecContext(bg, `UPDATE t_step SET state = ?, code = ?, message = ?, updated_at = ?, e_time = ?
+			WHERE state IN (`+marks+`)`, args...); err != nil {
 			return err
 		}
-		args = append([]any{models.StateFailed, message, now}, interrupted...)
-		_, err := tx.ExecContext(bg, `UPDATE t_task SET state = ?, message = ?, updated_at = ?
+		args = append([]any{models.StateFailed, message, now, now}, interrupted...)
+		_, err := tx.ExecContext(bg, `UPDATE t_task SET state = ?, message = ?, updated_at = ?, e_time = ?
 			WHERE state IN (`+marks+`)`, args...)
 		return err
 	})
@@ -137,6 +136,10 @@ func (d *Store) Task(name string) *TaskStore {
 }
 
 func (d *Store) TaskCreate(task *models.STask) error {
+	return insertTask(bg, d.db, task)
+}
+
+func insertTask(ctx context.Context, q queryer, task *models.STask) error {
 	now := time.Now()
 	task.ID, task.CreatedAt, task.UpdatedAt = uuid.NewV7(), now, now
 	if task.Timeout == 0 {
@@ -148,7 +151,7 @@ func (d *Store) TaskCreate(task *models.STask) error {
 	if task.OldState == nil {
 		task.OldState = new(models.StateStopped)
 	}
-	_, err := d.db.ExecContext(bg, `INSERT INTO t_task
+	_, err := q.ExecContext(ctx, `INSERT INTO t_task
 		(id, created_at, updated_at, name, workdir, timeout, cleanup, message, state, old_state, s_time, e_time)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		task.ID, task.CreatedAt, task.UpdatedAt, task.Name, task.Workdir, int64(task.Timeout), task.Cleanup,
@@ -229,32 +232,58 @@ func (d *Store) TaskCount(state models.State) (res int64) {
 	return
 }
 
-func (d *Store) TaskList(page, pageSize int64, str string) (res models.STasks, total int64) {
+type TaskSummary struct {
+	models.STask
+	StepCounts map[models.State]int64
+}
+
+// TaskPage reads the count and the step totals from one snapshot. Paginate
+// tasks before joining steps so a large DAG never displaces another task.
+func (d *Store) TaskPage(ctx context.Context, page, size int64, prefix string) ([]TaskSummary, int64, error) {
 	var where string
 	var args []any
-	if str != "" {
-		where, args = " WHERE name LIKE ?", []any{str + "%"}
+	if prefix != "" {
+		where, args = " WHERE name LIKE ?", []any{prefix + "%"}
 	}
-	if err := d.db.QueryRowContext(bg, "SELECT COUNT(*) FROM t_task"+where, args...).Scan(&total); err != nil {
-		slog.Error("count tasks", slog.Any("error", err))
-		return
-	}
-	// Order by creation time before paginating; the primary key breaks ties.
-	query := "SELECT id, name, state, cleanup, message, s_time, e_time FROM t_task" + where + " ORDER BY created_at DESC, id DESC"
-	if limit, offset, all := models.PageBounds(page, pageSize); !all {
-		query += " LIMIT ? OFFSET ?"
-		args = append(args, limit, offset)
-	}
-	tasks, err := collect(bg, d.db, func(s scanner) (*models.STask, error) {
-		var t models.STask
-		var message sql.NullString
-		err := s.Scan(&t.ID, &t.Name, &t.State, &t.Cleanup, &message, &t.STime, &t.ETime)
-		t.Message = message.String
-		return &t, err
-	}, query, args...)
+	var total int64
+	var tasks []TaskSummary
+	err := d.inTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM t_task"+where, args...).Scan(&total); err != nil {
+			return err
+		}
+		query := "SELECT id,created_at,name,state,cleanup,message,s_time,e_time FROM t_task" + where + " ORDER BY created_at DESC, id DESC"
+		if limit, offset, all := models.PageBounds(page, size); !all {
+			query += " LIMIT ? OFFSET ?"
+			args = append(args, limit, offset)
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT p.id,p.name,p.state,p.cleanup,p.message,p.s_time,p.e_time,s.state,COUNT(s.state)
+			FROM (`+query+`) p LEFT JOIN t_step s ON s.task_id = p.id
+			GROUP BY p.id, s.state ORDER BY p.created_at DESC, p.id DESC`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var task TaskSummary
+			var message sql.NullString
+			var state sql.NullInt64
+			var count int64
+			if err := rows.Scan(&task.ID, &task.Name, &task.State, &task.Cleanup, &message, &task.STime, &task.ETime, &state, &count); err != nil {
+				return err
+			}
+			if len(tasks) == 0 || tasks[len(tasks)-1].ID != task.ID {
+				task.Message = message.String
+				task.StepCounts = make(map[models.State]int64)
+				tasks = append(tasks, task)
+			}
+			if state.Valid {
+				tasks[len(tasks)-1].StepCounts[models.State(state.Int64)] = count
+			}
+		}
+		return rows.Err()
+	})
 	if err != nil {
-		slog.Error("list tasks", slog.Any("error", err))
-		return nil, total
+		return nil, 0, err
 	}
-	return tasks, total
+	return tasks, total, nil
 }

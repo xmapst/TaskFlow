@@ -41,7 +41,7 @@ func (h *Handler) DumpTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) dumpTask(taskName string) (*iproto.STaskReq, error) {
-	task, err := storage.Task(taskName).Get()
+	task, err := h.store.Task(taskName).Get()
 	if err != nil {
 		slog.Error(
 			"task dump",
@@ -55,14 +55,17 @@ func (h *Handler) dumpTask(taskName string) (*iproto.STaskReq, error) {
 		Timeout: task.Timeout,
 		Cleanup: task.Cleanup,
 	}
-	for _, env := range storage.Task(taskName).Env().List() {
+	for _, env := range h.store.Task(taskName).Env().List() {
 		res.Env = append(res.Env, &iproto.SEnv{
 			Name:   env.Name,
 			Value:  env.Value,
 			Secret: env.Secret,
 		})
 	}
-	steps := storage.Task(taskName).StepList(storage.All)
+	steps, err := h.store.Task(taskName).LoadSteps(storage.All)
+	if err != nil {
+		return nil, err
+	}
 	for _, step := range steps {
 		stepRes := &iproto.SStepReq{
 			Name:        step.Name,
@@ -73,7 +76,7 @@ func (h *Handler) dumpTask(taskName string) (*iproto.STaskReq, error) {
 			Timeout:     step.Timeout,
 			RetryPolicy: step.RetryPolicy.Data(),
 		}
-		envs := storage.Task(taskName).Step(step.Name).Env().List()
+		envs := h.store.Task(taskName).Step(step.Name).Env().List()
 		for _, env := range envs {
 			stepRes.Env = append(stepRes.Env, &iproto.SEnv{
 				Name:   env.Name,

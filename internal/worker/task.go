@@ -26,6 +26,7 @@ import (
 type sTask struct {
 	schedulerControl
 
+	worker      *Worker
 	runID       uuid.UUID
 	done        chan struct{}
 	cleanupOnce sync.Once
@@ -37,23 +38,25 @@ type sTask struct {
 	scriptDir     string
 	removeWorkdir bool
 	dagTasks      map[string]xdag.ITask
+	settled       chan xdag.Event
 }
 
 func (w *Worker) newTaskRun(taskName string, runID uuid.UUID) (_ *sTask, err error) {
 	t := &sTask{
-		stg:       storage.Task(taskName),
+		worker:    w,
+		stg:       w.store.Task(taskName),
 		taskName:  taskName,
 		dagTasks:  make(map[string]xdag.ITask),
 		scriptDir: filepath.Join(config.App.ScriptDir(), taskName),
 		done:      make(chan struct{}),
 	}
-	if _, exists := inflight.LoadOrStore(taskName, t); exists {
+	if _, exists := w.inflight.LoadOrStore(taskName, t); exists {
 		return nil, errors.New("task already claimed")
 	}
 	taskRow, err := t.stg.Get()
 	if err != nil || (runID.String() != "" && taskRow.ID != runID) ||
 		taskRow.State == nil || *taskRow.State != models.StatePending {
-		inflight.CompareAndDelete(taskName, t)
+		w.inflight.CompareAndDelete(taskName, t)
 		return nil, errors.New("stale or non-pending task delivery")
 	}
 	t.runID = taskRow.ID
@@ -61,43 +64,42 @@ func (w *Worker) newTaskRun(taskName string, runID uuid.UUID) (_ *sTask, err err
 	t.removeWorkdir = taskRow.Cleanup
 	defer func() {
 		if err != nil {
-			t.Stop()
-			_ = t.stg.Update(&models.STaskUpdate{
-				Message:  err.Error(),
-				State:    new(models.StateFailed),
-				OldState: new(models.StatePending),
-				STime:    new(time.Now()),
-				ETime:    new(time.Now()),
-			})
-			event.Send(iproto.EventFailed, t.taskName, "", err.Error())
-			// Release ownership only after the final database write and directory cleanup.
-			t.cleanup()
+			updErr := t.stg.FailSubmission(t.runID, err.Error())
+			if updErr != nil {
+				event.Send(iproto.EventError, t.taskName, "", updErr.Error())
+				err = errors.Join(err, updErr)
+			} else {
+				event.Send(iproto.EventFailed, t.taskName, "", err.Error())
+			}
+			// Setup never took ownership of the caller's workspace.
+			w.inflight.CompareAndDelete(taskName, t)
 		}
 	}()
 
-	for _, stepRow := range t.stg.StepList(storage.All) {
+	steps, err := t.stg.LoadSteps(storage.All)
+	if err != nil {
+		return nil, fmt.Errorf("load task steps: %w", err)
+	}
+	if len(steps) == 0 {
+		return nil, errors.New("task has no steps")
+	}
+	for _, stepRow := range steps {
 		t.dagTasks[stepRow.Name] = t.newStep(stepRow)
 	}
-	// New validates and freezes dependencies and installs native control handles
-	// before the task becomes visible to management requests.
-	t.scheduler, err = xdag.New(t.dagTasks)
+	// xdag calls the observer once per step. Buffer the whole graph so a
+	// slow database never holds up the scheduler's completion callback.
+	t.settled = make(chan xdag.Event, len(t.dagTasks))
+	t.scheduler, err = xdag.New(t.dagTasks, xdag.WithObserver(func(result xdag.Event) { t.settled <- result }))
 	if err != nil {
 		return nil, err
 	}
-	// 加入管理
-	for _, task := range t.dagTasks {
-		step := task.(*sStep)
-		stepManager.Store(step.managerKey(), step)
-	}
-	taskManager.Store(t.taskName, t)
+	event.Send(iproto.EventQueued, taskName, "", "")
+	w.tasks.Store(taskName, t)
 	return t, nil
 }
 
 func (t *sTask) Execute() (err error) {
-	defer func() {
-		// 清理资源
-		t.cleanup()
-	}()
+	defer t.cleanup()
 	// Preserve pre-start suspension in the database; native xdag owns the gate.
 	t.mu.Lock()
 	if t.closed {
@@ -120,19 +122,13 @@ func (t *sTask) Execute() (err error) {
 		initial.Message = "task is paused"
 	}
 	err = t.stg.Update(initial)
-	t.mu.Unlock()
 	if err != nil {
-		t.Stop()
 		event.Send(iproto.EventError, t.taskName, "", err.Error())
-		return err
-	}
-	if t.scheduler.Suspended() {
-		event.Send(iproto.EventPaused, t.taskName, "", initial.Message)
-	} else {
+	} else if *initial.State == models.StateRunning {
 		event.Send(iproto.EventExecute, t.taskName, "", "")
 	}
+	t.mu.Unlock()
 
-	res := new(models.STaskUpdate)
 	executionCtx := context.Background()
 	executed := false
 	defer func() {
@@ -150,23 +146,23 @@ func (t *sTask) Execute() (err error) {
 			_ = t.scheduler.Cancel(context.Background(), xdag.WithCause(err))
 			_, _ = t.scheduler.Execute(context.Background())
 		}
-		if !executed {
-			t.finalizeSteps(executionCtx)
+		if writeErr := t.finalizeSteps(executionCtx); writeErr != nil {
+			err = errors.Join(err, writeErr)
 		}
-		res.State = new(models.StateStopped)
-		res.Message = "task has stopped"
-		res.ETime = new(time.Now())
-		res.OldState = new(models.StateRunning)
+		res := &models.STaskUpdate{
+			State:    new(models.StateStopped),
+			Message:  "task has stopped",
+			ETime:    new(time.Now()),
+			OldState: initial.State,
+		}
 		if err != nil {
 			res.State = new(models.StateFailed)
 			res.Message = err.Error()
 		}
 		if updErr := t.stg.Update(res); updErr != nil {
-			slog.Warn(
-				"operation warning",
-				slog.String("task", t.taskName),
-				slog.Any("error", updErr),
-			)
+			err = errors.Join(err, updErr)
+			event.Send(iproto.EventError, t.taskName, "", updErr.Error())
+			return
 		}
 		if err != nil {
 			event.Send(endKind(err), t.taskName, "", res.Message)
@@ -175,6 +171,9 @@ func (t *sTask) Execute() (err error) {
 		}
 	}()
 
+	if err != nil {
+		return err
+	}
 	if err = t.initDir(); err != nil {
 		slog.Error(
 			"operation failed",
@@ -204,8 +203,7 @@ func (t *sTask) Execute() (err error) {
 
 	executionCtx = ctx
 	executed = true
-	_, err = t.scheduler.Execute(ctx)
-	t.finalizeSteps(ctx)
+	err = t.executeDAG(ctx)
 	if err != nil {
 		slog.Error(
 			"operation failed",
@@ -252,12 +250,15 @@ func (t *sTask) discardQueued() {
 		return
 	}
 	t.queuedOnce.Do(func() {
-		t.finalizeSteps(context.Background())
+		if err := t.finalizeSteps(context.Background()); err != nil {
+			event.Send(iproto.EventError, t.taskName, "", err.Error())
+		}
 		if err := t.stg.Update(&models.STaskUpdate{
 			State:   new(models.StateFailed),
 			ETime:   new(time.Now()),
 			Message: "task canceled before execution",
 		}); err != nil {
+			event.Send(iproto.EventError, t.taskName, "", err.Error())
 			slog.Error(
 				"finalize queued task",
 				slog.String("task", t.taskName),
@@ -276,88 +277,113 @@ func (t *sTask) cleanup() {
 		t.closed = true
 		t.clearTimersLocked()
 		t.mu.Unlock()
-		taskManager.CompareAndDelete(t.taskName, t)
-		for _, task := range t.dagTasks {
-			if step, ok := task.(*sStep); ok {
-				stepManager.CompareAndDelete(step.managerKey(), step)
-			}
-		}
+		t.worker.tasks.CompareAndDelete(t.taskName, t)
 		t.clearDir()
-		inflight.CompareAndDelete(t.taskName, t)
+		t.worker.inflight.CompareAndDelete(t.taskName, t)
 		if t.done != nil {
 			close(t.done)
 		}
 	})
 }
 
-// finalizeSteps persists the terminal state of steps that never ran. xdag
-// deliberately does not invoke hooks for skipped or pre-canceled tasks, so they
-// are recorded here instead of being left pending.
-func (t *sTask) finalizeSteps(ctx context.Context) {
+// Persist scheduler outcomes as they settle, after the runner and its logs
+// have finished. Skipped branches and pre-canceled steps settle here too.
+func (t *sTask) executeDAG(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for result := range t.settled {
+			t.mu.Lock()
+			err := t.persistStep(ctx, result.Task, result.State, result.Err)
+			t.mu.Unlock()
+			if err != nil {
+				// The final pass retries the write before publishing the task result.
+				slog.Warn("persist step outcome", slog.String("step", result.Task), slog.Any("error", err))
+			}
+		}
+	}()
+	defer func() {
+		close(t.settled)
+		<-done
+	}()
+	_, err := t.scheduler.Execute(ctx)
+	return err
+}
+
+// finalizeSteps reconciles outcomes missed during execution and handles runs
+// canceled before dispatch. Never announce a successful run with missing writes.
+func (t *sTask) finalizeSteps(ctx context.Context) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.closed = true
 	t.clearTimersLocked()
-	results := t.scheduler.Results()
-	for name, state := range t.scheduler.States() {
-		step, ok := t.dagTasks[name].(*sStep)
-		if !ok {
-			continue
-		}
-		update := &models.SStepUpdate{
-			ETime: new(time.Now()),
-		}
-		switch state {
-		case xdag.StatePending:
-			if !t.scheduler.Canceled() {
-				continue
-			}
-			fallthrough
-		case xdag.StateCanceled:
-			update.State = new(models.StateFailed)
-			update.Code = new(api.ExecCodeKilled)
-			update.Message = "step has been canceled"
-			if errors.Is(context.Cause(ctx), api.ErrExecTimeOut) ||
-				errors.Is(results[name].Err, api.ErrExecTimeOut) {
-				update.Code = new(api.ExecCodeTimeout)
-				update.Message = api.ErrExecTimeOut.Error()
-			}
-		case xdag.StateSkipped:
-			update.State = new(models.StateSkipped)
-			update.Code = new(api.ExecCodeSkipped)
-			update.Message = "skipped because dependency triggers did not match"
-		case xdag.StateSuccess, xdag.StateFailed:
-			if step.lastResult != nil {
-				stepUpdate := *step.lastResult
-				update = &stepUpdate
-			} else {
-				update.State = new(models.StateFailed)
-				update.Code = new(api.ExecCodeSystemErr)
-				update.Message = "step failed before execution completed"
-			}
-			if state == xdag.StateFailed && results[name].Err != nil {
-				update.State = new(models.StateFailed)
-				update.Message = results[name].Err.Error()
-			}
-		default:
-			continue
-		}
-		if err := step.stg.Update(update); err != nil {
-			slog.Error(
-				"persist scheduler terminal state",
-				slog.String("task", t.taskName),
-				slog.String("step", name),
-				slog.Any("error", err),
-			)
-			continue
-		}
-		// Execute 已经宣布过结果的步骤不再重复；其余（被取消、被跳过、
-		// 执行前失败）没有经过 Execute，在这里补发终态事件。
-		if !step.terminal {
-			step.terminal = true
-			event.Send(completionKind(update), t.taskName, name, update.Message)
+	var err error
+	for name, result := range t.scheduler.Results() {
+		if writeErr := t.persistStep(ctx, name, result.State, result.Err); writeErr != nil {
+			event.Send(iproto.EventError, t.taskName, name, writeErr.Error())
+			err = errors.Join(err, fmt.Errorf("persist step %s: %w", name, writeErr))
 		}
 	}
+	return err
+}
+
+// persistStep runs under t.mu. A terminal step has already been saved and announced.
+func (t *sTask) persistStep(ctx context.Context, name string, state xdag.State, cause error) error {
+	step := t.dagTasks[name].(*sStep)
+	if step.terminal {
+		return nil
+	}
+	update := &models.SStepUpdate{ETime: new(time.Now())}
+	switch state {
+	case xdag.StatePending:
+		if !t.scheduler.Canceled() {
+			return nil
+		}
+		fallthrough
+	case xdag.StateCanceled:
+		update.State = new(models.StateFailed)
+		update.Code = new(api.ExecCodeKilled)
+		update.Message = "step has been canceled"
+		if errors.Is(context.Cause(ctx), api.ErrExecTimeOut) || errors.Is(cause, api.ErrExecTimeOut) {
+			update.Code = new(api.ExecCodeTimeout)
+			update.Message = api.ErrExecTimeOut.Error()
+		}
+		if step.lastResult != nil && step.lastResult.OldState.OrUnknown() == models.StateRunning {
+			update.OldState = step.lastResult.OldState
+		}
+		if t.pauses[name] {
+			update.OldState = new(models.StatePaused)
+		}
+	case xdag.StateSkipped:
+		update.State = new(models.StateSkipped)
+		update.Code = new(api.ExecCodeSkipped)
+		update.Message = "skipped because dependency triggers did not match"
+	case xdag.StateSuccess, xdag.StateFailed:
+		if step.lastResult != nil {
+			*update = *step.lastResult
+		} else {
+			update.State = new(models.StateFailed)
+			update.Code = new(api.ExecCodeSystemErr)
+			update.Message = "step failed before execution completed"
+		}
+		if state == xdag.StateFailed && cause != nil {
+			if update.State.OrUnknown() == models.StateStopped {
+				update.Code = new(api.ExecCodeSystemErr)
+			}
+			update.State = new(models.StateFailed)
+			update.Message = cause.Error()
+		}
+	default:
+		return nil
+	}
+	if err := step.stg.Update(update); err != nil {
+		return err
+	}
+	t.stopTimerLocked(name)
+	delete(t.pauses, name)
+	step.terminal = true
+	event.Send(completionKind(update), t.taskName, name, update.Message)
+	return nil
 }
 
 func (t *sTask) initDir() error {

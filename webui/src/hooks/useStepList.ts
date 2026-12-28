@@ -5,13 +5,14 @@
  * success / failed / skipped 终态后停止轮询。调用失败不会中断轮询。
  */
 
-import { useEffect, useState } from 'react'
+import { useMemo } from 'react'
 import type { StepRes } from '@/types/api'
 import { listSteps } from '@/api/step'
-import { isSettledCode, startPoll } from '@/api/poll'
+import { useExecutionPoll } from './useExecutionPoll'
 import { getStateOrder } from '@/constants/state'
 
 const POLL_INTERVAL = 500
+const EMPTY_STEPS: StepRes[] = []
 
 export interface StepListResult {
   steps: StepRes[]
@@ -25,69 +26,16 @@ export interface StepListResult {
   live: boolean
   /** 任务已进入终态，轮询已停止 */
   finished: boolean
+  refresh: () => void
 }
 
 export function useStepList(taskName: string | null): StepListResult {
-  const [steps, setSteps] = useState<StepRes[]>([])
-  const [code, setCode] = useState<number | null>(null)
-  const [message, setMessage] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [live, setLive] = useState(false)
-  const [finished, setFinished] = useState(false)
-
-  useEffect(() => {
-    if (!taskName) {
-      setSteps([])
-      setCode(null)
-      setMessage('')
-      setError(null)
-      setLive(false)
-      setFinished(false)
-      return
-    }
-
-    let disposed = false
-    setSteps([])
-    setCode(null)
-    setMessage('')
-    setLoading(true)
-    setError(null)
-    setFinished(false)
-    setLive(true)
-
-    const stop = startPoll(async () => {
-      try {
-        const result = await listSteps(taskName)
-        if (disposed) return true
-        setSteps(result.data ?? [])
-        setCode(result.code)
-        setMessage(result.message ?? '')
-        setLoading(false)
-        setError(null)
-        if (isSettledCode(result.code)) {
-          setLive(false)
-          setFinished(true)
-          return true
-        }
-        return false
-      } catch (reason) {
-        if (!disposed) {
-          setError(reason instanceof Error ? reason.message : '请求失败')
-          setLoading(false)
-        }
-        return false
-      }
-    }, POLL_INTERVAL)
-
-    return () => {
-      disposed = true
-      stop()
-      setLive(false)
-    }
-  }, [taskName])
-
-  return { steps, code, message, loading, error, live, finished }
+  const query = useMemo(
+    () => taskName ? (signal: AbortSignal) => listSteps(taskName, signal) : null,
+    [taskName],
+  )
+  const { data, ...state } = useExecutionPoll(query, POLL_INTERVAL, '未找到步骤')
+  return { ...state, steps: data ?? EMPTY_STEPS }
 }
 
 /**

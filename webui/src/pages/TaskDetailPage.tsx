@@ -6,7 +6,7 @@
  * 每个 Tab 都能拿到整块可用高度，避免信息栏与画布互相挤占空间。
  *
  * 任务详情、步骤列表和步骤日志共用实时 WebSocket 连接。
- * 切换 Tab 不会中断订阅；步骤日志仅在抽屉打开时订阅。
+ * 仅在步骤抽屉的输出页签可见时轮询日志。
  */
 
 import { type JSX, useCallback, useMemo, useState } from 'react'
@@ -18,7 +18,7 @@ import { computeStepStats, sortStepsStable, useStepList } from '@/hooks/useStepL
 import { useAsyncAction } from '@/hooks/useAsyncAction'
 import { deleteTask, dumpTask, manageTask } from '@/api/task'
 import { manageStep } from '@/api/step'
-import { ACTION_META, availableActions, getStateLabel } from '@/constants/state'
+import { ACTION_META, availableActions, getStateLabel, isTerminalState } from '@/constants/state'
 import {
   displayTime,
   downloadText,
@@ -56,14 +56,22 @@ function resolveInitialTab(value: string | null): MainTab {
 }
 
 export function TaskDetailPage(): JSX.Element {
-  const { taskName: rawName } = useParams<{ taskName: string }>()
+  // 路由参数已由 react-router 解码。
+  const { taskName } = useParams<{ taskName: string }>()
+  if (!taskName) return <EmptyHint description="缺少任务名称" hint="请从任务列表进入详情页。" />
+  return <TaskDetail key={taskName} taskName={taskName} />
+}
+
+function TaskDetail({ taskName }: { taskName: string }): JSX.Element {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
-  // 路由参数已由 react-router 解码，直接使用
-  const taskName = rawName ?? ''
 
-  const detail = useTaskDetail(taskName || null)
-  const stepList = useStepList(taskName || null)
+  const detail = useTaskDetail(taskName)
+  const stepList = useStepList(taskName)
+  const refreshTask = useCallback(() => {
+    detail.refresh()
+    stepList.refresh()
+  }, [detail.refresh, stepList.refresh])
   const [activeStep, setActiveStep] = useState<string | null>(null)
   /** 右键菜单的目标步骤与位置 */
   const [contextMenu, setContextMenu] = useState<{ step: string; x: number; y: number } | null>(null)
@@ -87,6 +95,7 @@ export function TaskDetailPage(): JSX.Element {
   const manageTaskAction = useAsyncAction(
     async (action: ManageAction) => {
       await manageTask(taskName, action)
+      refreshTask()
     },
     { errorPrefix: '操作失败' },
   )
@@ -121,6 +130,7 @@ export function TaskDetailPage(): JSX.Element {
   const manageStepAction = useAsyncAction(
     async (stepName: string, action: ManageAction) => {
       await manageStep(taskName, stepName, action)
+      refreshTask()
     },
     { errorPrefix: '操作失败' },
   )
@@ -130,10 +140,6 @@ export function TaskDetailPage(): JSX.Element {
   const handleContextStep = useCallback((stepName: string, position: { x: number; y: number }) => {
     setContextMenu({ step: stepName, x: position.x, y: position.y })
   }, [])
-
-  if (!taskName) {
-    return <EmptyHint description="缺少任务名称" hint="请从任务列表进入详情页。" />
-  }
 
   const taskActions = availableActions(detail.task?.state)
   const envCount = detail.task?.env?.length ?? 0
@@ -160,7 +166,10 @@ export function TaskDetailPage(): JSX.Element {
         </div>
 
         <div className="task-detail__bar-right">
-          <LiveBadge live={detail.live && stepList.live} finished={stepList.finished} />
+          <LiveBadge
+            live={(detail.live || detail.finished) && (stepList.live || stepList.finished)}
+            finished={detail.finished && stepList.finished}
+          />
           {taskActions.map((action) => (
             <Button
               key={action}
@@ -187,7 +196,7 @@ export function TaskDetailPage(): JSX.Element {
               >
                 <Menu.Item key="workspace">工作目录</Menu.Item>
                 <Menu.Item key="dump">导出配置</Menu.Item>
-                <Menu.Item key="delete">删除任务</Menu.Item>
+                <Menu.Item key="delete" disabled={!isTerminalState(detail.task?.state)}>删除任务</Menu.Item>
               </Menu>
             }
           >
@@ -243,6 +252,8 @@ export function TaskDetailPage(): JSX.Element {
                 >
                   {detail.loading && !detail.task ? (
                     <LoadingBlock tip="加载中" />
+                  ) : detail.error && !detail.task ? (
+                    <EmptyHint description={detail.error} compact />
                   ) : (
                     <MetaList>
                       <MetaItem label="步骤总数" value={detail.task?.count ?? steps.length} mono />
@@ -283,8 +294,10 @@ export function TaskDetailPage(): JSX.Element {
                   grow
                   className="task-detail__grid-col"
                 >
-                  {steps.length === 0 ? (
-                    <EmptyHint description="暂无步骤" compact />
+                  {stepList.loading && steps.length === 0 ? (
+                    <LoadingBlock tip="正在加载步骤" />
+                  ) : steps.length === 0 ? (
+                    <EmptyHint description={stepList.error ?? '暂无步骤'} compact />
                   ) : (
                     <ul className="step-list">
                       {steps.map((step) => (
@@ -377,7 +390,12 @@ export function TaskDetailPage(): JSX.Element {
       ) : null}
 
       {/* ---------- 步骤抽屉 ---------- */}
-      <StepDrawer taskName={taskName} stepName={activeStep} onClose={() => setActiveStep(null)} />
+      <StepDrawer
+        taskName={taskName}
+        stepName={activeStep}
+        onClose={() => setActiveStep(null)}
+        onManaged={refreshTask}
+      />
     </div>
   )
 }

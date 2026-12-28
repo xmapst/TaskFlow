@@ -5,11 +5,8 @@ import (
 
 	"github.com/xmapst/taskflow/api/iproto"
 	"github.com/xmapst/taskflow/internal/chanrpc"
-	"github.com/xmapst/taskflow/internal/event"
 	"github.com/xmapst/taskflow/internal/runner"
 )
-
-func stepManagerKey(taskName, stepName string) string { return taskName + "/" + stepName }
 
 func (w *Worker) startRPC() error {
 	return errors.Join(
@@ -30,8 +27,8 @@ func (w *Worker) approveStep(message iproto.ApprovalDecision) (struct{}, error) 
 	if err := w.ctx.Err(); err != nil {
 		return struct{}{}, err
 	}
-	if value, ok := stepManager.Load(stepManagerKey(message.TaskName, message.StepName)); ok {
-		if step, ok := value.(*sStep); ok {
+	if task, ok := w.lookup(message.TaskName); ok {
+		if step, ok := task.dagTasks[message.StepName].(*sStep); ok {
 			step.signal(runner.Signal{Token: message.ID, Status: message.Status})
 		}
 	}
@@ -62,7 +59,6 @@ func (w *Worker) dispatchTask(message iproto.TaskSubmission) (struct{}, error) {
 	if err := <-claimed; err != nil {
 		return struct{}{}, err
 	}
-	event.Send(iproto.EventQueued, message.Name, "", "")
 	return struct{}{}, nil
 }
 
@@ -75,9 +71,8 @@ func (w *Worker) controlTask(message iproto.TaskControl) (struct{}, error) {
 	w.controls.Add(1)
 	w.lifecycleMu.RUnlock()
 	defer w.controls.Done()
-	value, ok := taskManager.Load(message.Name)
-	task, valid := value.(*sTask)
-	if !ok || !valid || task.runID != message.ID {
+	task, ok := w.lookup(message.Name)
+	if !ok || task.runID != message.ID {
 		return struct{}{}, errors.New("stale or unclaimed task control")
 	}
 	return struct{}{}, task.control(message.Step, message.Action, message.Duration)

@@ -10,27 +10,29 @@ import type { RpcValue } from './poll'
 import { stream } from './socket'
 
 /** 步骤列表；code 是所属任务的状态 */
-export function listSteps(taskName: string): Promise<RpcValue<StepRes[]>> {
-  return stream().call<RpcValue<StepRes[]>>('step.list', { task: taskName })
+export function listSteps(taskName: string, signal?: AbortSignal): Promise<RpcValue<StepRes[]>> {
+  return stream().call<RpcValue<StepRes[]>>('step.list', { task: taskName }, undefined, signal)
 }
 
 /** 步骤详情；code 是该步骤的状态 */
-export function getStep(taskName: string, stepName: string): Promise<RpcValue<StepRes>> {
-  return stream().call<RpcValue<StepRes>>('step.get', { task: taskName, step: stepName })
+export function getStep(taskName: string, stepName: string, signal?: AbortSignal): Promise<RpcValue<StepRes>> {
+  return stream().call<RpcValue<StepRes>>('step.get', { task: taskName, step: stepName }, undefined, signal)
 }
 
-/**
- * 读取步骤日志。
- *
- * @param offset 已读到的最后一行行号，-1 表示从头开始；只返回行号更大的增量。
- *        code 是步骤状态：进入终态且没有新行，说明日志已完整。
- */
+interface StepLogPage extends RpcValue<StepLogRes[]> {
+  /** 旧版服务只返回日志行和执行状态。 */
+  nextOffset?: number
+  done?: boolean
+}
+
+/** offset 为已读到的最后一行行号，-1 表示从头开始。 */
 export function getStepLog(
   taskName: string,
   stepName: string,
   offset: number,
-): Promise<RpcValue<StepLogRes[]>> {
-  return stream().call<RpcValue<StepLogRes[]>>('step.log', { task: taskName, step: stepName, offset })
+  signal?: AbortSignal,
+): Promise<StepLogPage> {
+  return stream().call<StepLogPage>('step.log', { task: taskName, step: stepName, offset }, undefined, signal)
 }
 
 /**

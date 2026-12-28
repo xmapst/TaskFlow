@@ -7,7 +7,7 @@ import { useStepDetail } from '@/hooks/useStepDetail'
 import { linesToText, useStepLog } from '@/hooks/useStepLog'
 import { useAsyncAction } from '@/hooks/useAsyncAction'
 import { manageStep } from '@/api/step'
-import { ACTION_META, availableActions, getExitCodeLevel, scriptLanguage } from '@/constants/state'
+import { ACTION_META, availableActions, getExitCodeLevel, isTerminalState, scriptLanguage } from '@/constants/state'
 import {
   copyText,
   displayTime,
@@ -16,7 +16,7 @@ import {
   formatDuration,
   formatGoDuration,
 } from '@/utils/format'
-import { EnvList, LiveBadge, LoadingBlock } from '@/components/common/Layout'
+import { EmptyHint, EnvList, LiveBadge, LoadingBlock } from '@/components/common/Layout'
 import { StateTag } from '@/components/common/StateTag'
 import { CodeEditor } from '@/components/editor/CodeEditor'
 import { LogViewer } from '@/components/log/LogViewer'
@@ -28,6 +28,7 @@ export interface StepDrawerProps {
   /** null 表示关闭 */
   stepName: string | null
   onClose: () => void
+  onManaged: () => void
 }
 
 type OptionMount = { source?: unknown; target?: unknown; type?: unknown; readOnly?: unknown }
@@ -39,15 +40,15 @@ function mountLabel(mount: OptionMount): string {
   return `${source} → ${target} (${type}${mount.readOnly === true ? ', 只读' : ''})`
 }
 
-export function StepDrawer({ taskName, stepName, onClose }: StepDrawerProps): JSX.Element {
+export function StepDrawer({ taskName, stepName, onClose, onManaged }: StepDrawerProps): JSX.Element {
   const detail = useStepDetail(taskName, stepName)
-  const log = useStepLog(taskName, stepName)
-
   const [activeTab, setActiveTab] = useState('info')
+  const showOutput = activeTab === 'output'
+  const log = useStepLog(taskName, stepName, showOutput)
   // 切换步骤时回到第一个 tab
   useEffect(() => {
     setActiveTab('info')
-  }, [stepName])
+  }, [taskName, stepName])
 
   const step = detail.step
   const actions = availableActions(step?.state)
@@ -57,6 +58,8 @@ export function StepDrawer({ taskName, stepName, onClose }: StepDrawerProps): JS
     async (action: ManageAction) => {
       if (!stepName) return
       await manageStep(taskName, stepName, action)
+      detail.refresh()
+      onManaged()
     },
     { errorPrefix: '操作失败' },
   )
@@ -103,16 +106,21 @@ export function StepDrawer({ taskName, stepName, onClose }: StepDrawerProps): JS
             {stepName}
           </span>
           <StateTag state={step?.state} size="small" />
-          <LiveBadge live={log.live} finished={log.finished} />
+          <LiveBadge
+            live={showOutput ? log.live : detail.live}
+            finished={showOutput ? log.finished : isTerminalState(step?.state)}
+          />
         </div>
       }
       footer={null}
       className="step-drawer"
-      // 抽屉里有大量实时数据，卸载以释放两条连接
+      // 关闭抽屉时释放日志视图和编辑器。
       unmountOnExit
     >
       {detail.loading && !step ? (
         <LoadingBlock tip="加载步骤详情" />
+      ) : detail.error && !step ? (
+        <EmptyHint description={detail.error} compact />
       ) : (
         <Tabs
           activeTab={activeTab}
@@ -120,7 +128,7 @@ export function StepDrawer({ taskName, stepName, onClose }: StepDrawerProps): JS
           size="small"
           destroyOnHide
           className="step-drawer__tabs"
-          extra={activeTab === 'output' ? (
+          extra={showOutput ? (
             <div className="step-drawer__tab-extra">
               {detail.message && detail.message !== step?.message ? (
                 <span className="step-drawer__hint u-truncate">{detail.message}</span>
@@ -276,7 +284,7 @@ export function StepDrawer({ taskName, stepName, onClose }: StepDrawerProps): JS
             </div>
           </Tabs.TabPane>
 
-          <Tabs.TabPane key="output" title="输出">
+          <Tabs.TabPane key="output" title="输出" destroyOnHide={false}>
             <div className="step-drawer__log">
               <LogViewer
                 lines={log.lines}

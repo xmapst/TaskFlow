@@ -7,7 +7,7 @@
  * kind 是事件类型（见 EventKind），task/step 指明对象（任务级事件 step 为空），
  * reason 是原因（错误或结果消息，kind 本身足够说明时为空），at 是后端发生时间（纳秒）。
  * seq 是服务端的事件序号，用于断线后从断点续传：
- * 重连时带上 { since: 上一次看到的 seq }，服务端先把断线期间的事件补发过来。
+ * 重连时带上 { since: 上一次看到的 seq, epoch: 服务进程标识 }，服务端先把断线期间的事件补发过来。
  * 序号出现跳跃说明中间的事件已经过期或被丢弃。
  *
  * 该 store 全局常驻：事件流是应用级信息，切换页面不应中断，
@@ -85,6 +85,8 @@ const MAX_EVENTS = 500
 /** 服务端事件帧 */
 interface EventFrame {
   seq?: unknown
+  epoch?: unknown
+  gap?: unknown
   kind?: unknown
   task?: unknown
   step?: unknown
@@ -121,6 +123,7 @@ let localId = 0
 interface EventState {
   events: AppEvent[]
   live: boolean
+  hasGap: boolean
   /** 是否暂停接收（便于用户静态查看列表） */
   paused: boolean
   /** 未读计数，用于侧栏角标 */
@@ -136,30 +139,54 @@ interface EventState {
 /** 模块级持有订阅：store 只存可序列化状态，连接实例不进 state */
 let subscription: StreamSubscription | null = null
 
-/** 已收到的最大事件序号，重连时作为续传游标 */
 let lastSeq = 0
+let epoch: string | undefined
+let retry: number | undefined
+let delay = 1000
 
-/** 订阅参数：还没有游标时从新事件开始，有了就补齐断线期间的缺口 */
-function cursor(): { since: number } | undefined {
-  return lastSeq > 0 ? { since: lastSeq } : undefined
+function cursor() {
+  return lastSeq > 0 ? { since: lastSeq, epoch } : undefined
 }
 
 export const useEventStore = create<EventState>((set, get) => ({
   events: [],
   live: false,
+  hasGap: false,
   paused: false,
   unread: 0,
 
   connect: () => {
-    if (subscription) return
+    if (subscription || retry !== undefined) return
+    // 连接仍然可用时，单个订阅也可能因为长轮询超时而结束。
+    const retryWatch = () => {
+      subscription = null
+      set({ live: false })
+      retry = window.setTimeout(() => {
+        retry = undefined
+        get().connect()
+      }, delay)
+      delay = Math.min(delay * 2, 30_000)
+    }
     subscription = stream().subscribe('event.watch', cursor(), {
       onOpen: () => set({ live: true }),
       onUpdate: (frame) => {
         const payload = frame.data as EventFrame | null | undefined
-        // 游标先推进：暂停只影响是否入列表，不该让重连去补已经看过的事件
-        if (typeof payload?.seq === 'number' && payload.seq > lastSeq) lastSeq = payload.seq
-        if (get().paused) return
         if (!payload) return
+        delay = 1000
+        const nextEpoch = typeof payload.epoch === 'string' ? payload.epoch : undefined
+        const restart = epoch !== undefined && nextEpoch !== epoch
+        if (restart) {
+          lastSeq = 0
+          set({ events: [], unread: 0, hasGap: true })
+        }
+        epoch = nextEpoch
+        // 暂停只影响列表，仍然要更新续传位置。
+        if (typeof payload.seq === 'number') {
+          if (payload.seq <= lastSeq && epoch) return
+          if (payload.gap || (lastSeq > 0 && payload.seq !== lastSeq + 1)) set({ hasGap: true })
+          lastSeq = payload.seq
+        }
+        if (get().paused) return
         localId -= 1
         const event = toEvent(payload, localId)
         if (!event) return
@@ -177,17 +204,21 @@ export const useEventStore = create<EventState>((set, get) => ({
         subscription?.update(cursor())
         set({ live: false })
       },
-      onError: () => set({ live: false }),
+      onError: retryWatch,
+      onDone: retryWatch,
     })
   },
 
   disconnect: () => {
+    window.clearTimeout(retry)
+    retry = undefined
+    delay = 1000
     subscription?.close()
     subscription = null
     set({ live: false })
   },
 
   setPaused: (paused) => set({ paused }),
-  clear: () => set({ events: [], unread: 0 }),
+  clear: () => set({ events: [], unread: 0, hasGap: false }),
   markRead: () => set({ unread: 0 }),
 }))

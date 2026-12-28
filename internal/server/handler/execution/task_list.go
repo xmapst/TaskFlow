@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -8,7 +9,6 @@ import (
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/httpx"
 	"github.com/xmapst/taskflow/api/iproto"
-	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/internal/storage/models"
 )
 
@@ -46,10 +46,15 @@ func (h *Handler) ListTasks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	req.Prefix = query.Get("prefix")
-	httpx.Send(w, r, api.WithData(h.listTasks(req)))
+	page, err := h.listTasks(r.Context(), req)
+	if err != nil {
+		httpx.Send(w, r, api.WithError[any](err))
+		return
+	}
+	httpx.Send(w, r, api.WithData(page))
 }
 
-func (h *Handler) listTasks(req *iproto.SPageReq) *iproto.STaskListDetailRes {
+func (h *Handler) listTasks(ctx context.Context, req *iproto.SPageReq) (*iproto.STaskListDetailRes, error) {
 	// Normalize a copy: callers may retain req.
 	page := iproto.SPageReq{
 		Page: 1,
@@ -67,9 +72,9 @@ func (h *Handler) listTasks(req *iproto.SPageReq) *iproto.STaskListDetailRes {
 		page.Size = 500
 	}
 	req = &page
-	tasks, total := storage.TaskList(req.Page, req.Size, req.Prefix)
-	if tasks == nil {
-		return nil
+	tasks, total, err := h.store.TaskPage(ctx, req.Page, req.Size, req.Prefix)
+	if err != nil || len(tasks) == 0 {
+		return nil, err
 	}
 	pageTotal := total / req.Size
 	if total%req.Size != 0 {
@@ -93,17 +98,11 @@ func (h *Handler) listTasks(req *iproto.SPageReq) *iproto.STaskListDetailRes {
 				End:   task.ETimeStr(),
 			},
 		}
-		st := storage.Task(task.Name)
-
-		// Report the steps that are currently running.
-		steps := st.StepStateList(storage.All)
-		res.Count = int64(len(steps))
-		var groups = make(map[models.State][]string)
-		for name, state := range steps {
-			groups[state] = append(groups[state], name)
+		for _, count := range task.StepCounts {
+			res.Count += count
 		}
-		res.Message = h.generateStateMessage(res.Message, groups)
+		res.Message = h.generateStateMessage(res.Message, task.StepCounts)
 		list.Tasks = append(list.Tasks, res)
 	}
-	return list
+	return list, nil
 }

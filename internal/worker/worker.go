@@ -6,16 +6,17 @@ import (
 	"sync"
 
 	"github.com/xmapst/taskflow/internal/runner"
+	"github.com/xmapst/taskflow/internal/storage"
 	"github.com/xmapst/taskflow/pkg/tunny"
 )
 
-var (
-	inflight    sync.Map
-	taskManager sync.Map
-	stepManager sync.Map
-)
-
 type Worker struct {
+	store *storage.Store
+	// Reserve the name during setup, but publish only fully initialized runs
+	// to control and approval requests. Both maps are keyed by task name.
+	inflight sync.Map
+	tasks    sync.Map
+
 	ctx         context.Context
 	cancel      context.CancelFunc
 	pool        *tunny.Pool
@@ -25,13 +26,27 @@ type Worker struct {
 }
 
 func New(ctx context.Context) *Worker {
+	return NewWithStore(ctx, storage.Default())
+}
+
+// NewWithStore binds this worker and all its runs to the same database.
+func NewWithStore(ctx context.Context, store *storage.Store) *Worker {
 	ctx, cancel := context.WithCancel(ctx)
 	w := &Worker{
+		store:  store,
 		ctx:    ctx,
 		cancel: cancel,
 		pool:   tunny.NewCallback(1),
 	}
 	return w
+}
+
+func (w *Worker) lookup(name string) (*sTask, bool) {
+	value, ok := w.tasks.Load(name)
+	if !ok {
+		return nil, false
+	}
+	return value.(*sTask), true
 }
 
 func (w *Worker) Start() error {
@@ -70,7 +85,7 @@ func (w *Worker) shutdown() {
 
 	// A suspended scheduler can otherwise keep a pool worker blocked forever.
 	var wg sync.WaitGroup
-	taskManager.Range(func(_, value any) bool {
+	w.tasks.Range(func(_, value any) bool {
 		if task, ok := value.(*sTask); ok {
 			wg.Go(task.Stop)
 		}
@@ -80,7 +95,7 @@ func (w *Worker) shutdown() {
 	w.controls.Wait()
 	w.pool.Close()
 	// Clean up any claims that did not reach Execute.
-	taskManager.Range(func(_, value any) bool {
+	w.tasks.Range(func(_, value any) bool {
 		if task, ok := value.(*sTask); ok {
 			task.discardQueued()
 		}

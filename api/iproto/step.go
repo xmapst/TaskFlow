@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/tidwall/gjson"
+
+	"github.com/xmapst/taskflow/api"
 )
 
 // SStepOptions holds executor-specific settings as raw JSON. The selected
@@ -112,3 +114,12 @@ type SStepLogRes struct {
 }
 
 type SStepLogsRes []*SStepLogRes
+
+// SStepLogPageRes preserves the step.log envelope and data array. Incremental
+// reads include the next offset and whether the terminal step has been drained.
+// Both are absent for snapshots and responses from older servers.
+type SStepLogPageRes struct {
+	api.Response[SStepLogsRes]
+	NextOffset *int64 `json:"nextOffset,omitzero" yaml:"nextOffset,omitempty"`
+	Done       *bool  `json:"done,omitzero" yaml:"done,omitempty"`
+}

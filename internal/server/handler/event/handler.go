@@ -2,7 +2,6 @@ package event
 
 import (
 	"context"
-	"io"
 
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/iproto"
@@ -17,27 +16,22 @@ func (h *Handler) RegisterRPC(router *wsrpc.Router) error {
 	return router.Stream(api.RPCTopicEvent, func(ctx *wsrpc.Context) (wsrpc.Stream, error) {
 		var request struct {
 			Since uint64 `json:"since"`
+			Epoch string `json:"epoch"`
 		}
 		if err := ctx.Bind(&request); err != nil {
 			return nil, err
 		}
-		return h.subscribe(request.Since)
+		return &session{cursor: event.SubscribeSince(request.Since, request.Epoch)}, nil
 	})
-}
-
-func (h *Handler) subscribe(since uint64) (*session, error) {
-	replay, err := event.SubscribeSince(since)
-	if err != nil {
-		return nil, err
-	}
-	return &session{backlog: replay.Backlog, stream: replay.Stream, id: replay.ID}, nil
 }
 
 // Event is one entry of the feed.
 type Event struct {
 	// Seq is the position in the stream; a jump means events were dropped or
 	// aged out of the replay window.
-	Seq uint64 `json:"seq"`
+	Seq   uint64 `json:"seq"`
+	Epoch string `json:"epoch"`
+	Gap   bool   `json:"gap,omitzero"`
 	// Kind says what happened, e.g. "execute", "succeeded", "failed".
 	Kind iproto.EventKind `json:"kind"`
 	// Task is the task the event is about.
@@ -51,42 +45,20 @@ type Event struct {
 	At int64 `json:"at"`
 }
 
-func frame(e event.Sequenced[event.Notice]) Event {
-	return Event{
-		Seq:    e.Seq,
-		Kind:   e.Value.Kind,
-		Task:   e.Value.Subject.Task,
-		Step:   e.Value.Subject.Step,
-		Reason: e.Value.Reason,
-		At:     e.Value.At,
-	}
-}
-
 type session struct {
-	// backlog holds the retained events that predate the subscription; it is
-	// drained into frames before the live stream is read.
-	backlog []event.Sequenced[event.Notice]
-	stream  event.Stream[event.Sequenced[event.Notice]]
-	id      int64
+	cursor *event.Cursor
 }
 
 func (s *session) Next(ctx context.Context) (any, error) {
-	if len(s.backlog) > 0 {
-		e := s.backlog[0]
-		s.backlog = s.backlog[1:]
-		return frame(e), nil
+	e, err := s.cursor.Next(ctx)
+	if err != nil {
+		return nil, err
 	}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case e, ok := <-s.stream:
-		if !ok {
-			return nil, io.EOF
-		}
-		return frame(e), nil
-	}
+	return Event{
+		Seq: e.Seq, Epoch: e.Epoch, Gap: e.Gap,
+		Kind: e.Value.Kind, Task: e.Value.Subject.Task, Step: e.Value.Subject.Step,
+		Reason: e.Value.Reason, At: e.Value.At,
+	}, nil
 }
 
-func (s *session) Close() {
-	event.Unsubscribe(s.id)
-}
+func (s *session) Close() { s.cursor.Close() }

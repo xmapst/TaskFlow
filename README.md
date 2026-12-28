@@ -126,16 +126,18 @@ make
 
 终端不在统一 WebSocket 内，见下文「WebShell 工作台」。文件上传使用 tusd 断点续传端点 `/api/v1/files/`，元数据 `task_name` 指定目标任务工作区。
 
-`step.log` 通过 `offset` 获取增量：不传 `offset` 返回完整快照；传 `-1` 从头开始；传已读到的最后一行行号则只返回行号更大的行。步骤处于终态（`code` 为 1000/1002/1006 等）且没有新行时，说明日志已完整，客户端可停止轮询。
+`step.log` 省略 `offset` 时返回完整快照。增量读取从 `offset: -1` 开始，每页最多 500 行，下一次请求将 `offset` 设为响应中的 `nextOffset`。当 `done` 为 `true` 时，步骤已结束且所有日志都已读完。步骤暂停或等待重试时，已保存的输出仍可读取。终止请求发出后，执行器完成日志收尾才写入步骤终态。读取失败时保留原游标重试。
 
 `workspace.get` 返回目录列表或最多 256 KiB 的文件数据。文件结果以 Base64 传输；客户端将返回的 `offset` 用于下一次请求，直到 `eof`。
 
 `task.get`、`step.list`、`step.get`、`step.log` 和 `system.watch` 的结果沿用 HTTP 接口的 `{code, message, timestamp, data}` 信封：`code` 是对象的执行状态（成功、运行中、失败、已暂停等），`message` 只在有错误或附加说明时非空。
 
+`task.get`、`step.get` 和 `step.list` 在记录不存在时返回 `code: 1003`。读取失败时返回 `code: 1002` 且 `data: null`，客户端可重试。
+
 `event.watch` 的每一帧是一个结构化事件：
 
 ```json
-{"seq": 42, "kind": "failed", "task": "t1", "step": "s1", "reason": "step has been canceled", "at": 1735000000000000000}
+{"seq": 42, "epoch": "0194194f-3d00-7000-8000-000000000001", "kind": "failed", "task": "t1", "step": "s1", "reason": "step has been canceled", "at": 1735000000000000000}
 ```
 
 - `kind`：事件类型，任务和步骤共用同一组取值：
@@ -151,7 +153,9 @@ make
 - `task` / `step`：事件对象，任务级事件的 `step` 为空。
 - `reason`：原因，如错误或步骤结果消息；`kind` 足以说明时省略。
 - `at`：事件发生时间，Unix 纳秒。
-- `seq`：事件序号，断线重连时用 `since` 续传。
+- `seq`：当前服务进程内的事件序号。首次订阅时省略 `since` 或传 0，只接收新事件。
+- `epoch`：服务启动时生成的标识。重连时将最后一帧的 `seq` 和 `epoch` 分别作为 `since` 和 `epoch` 传回，服务端会补发后续事件。
+- `gap`：服务重启或游标落后于内存保留的最近 4096 条事件时，补发的首帧带有 `gap: true`。此时可用 `task.get` 和 `step.list` 重新获取当前状态。
 
 `system.watch` 每 3 秒采样一次系统指标，在下一次读取时返回变化后的快照。`system.update` 接受 1 至 150 之间的整数，缩容会等待即将退出的工作进程完成手头任务。调整仅在内存中生效，重启后重新使用 `pool_size` 配置。
 
@@ -177,7 +181,9 @@ make
 
 ### 创建任务
 
-通过 `task.create` 提交任务定义。`params.content` 携带原文，`params.format` 使用 `json` 或 `yaml`。任务创建后会进入队列。任务名由服务端生成；可选的 `workdir` 指定工作区内的相对目录，省略时默认使用任务名。可选的 `cleanup` 设为 `true` 时，任务结束后会删除该工作目录；默认 `false`，保留目录以便查看、下载产物或被后续任务复用。多个任务可以指定同一个 `workdir`，同时运行时需自行避免互相覆盖文件。
+通过 `task.create` 提交任务定义。`params.content` 携带原文，`params.format` 使用 `json` 或 `yaml`。工作池有空闲执行器时接收任务，满载时返回 RPC 错误 `-32001`，客户端可稍后重试。任务、步骤及其环境变量在同一事务内保存，工作池拒绝接收时会清理本次提交。任务名由服务端生成；可选的 `workdir` 指定工作区内的相对目录，省略时默认使用任务名。可选的 `cleanup` 设为 `true` 时，任务结束后会删除该工作目录；默认 `false`，保留目录以便查看、下载产物或被后续任务复用。多个任务可以指定同一个 `workdir`，同时运行时需自行避免互相覆盖文件。
+
+`task.delete` 仅允许删除已结束的任务。等待、运行或暂停中的任务需先终止。服务重启时会将中断的任务及未完成的步骤标记为失败，并保留已完成步骤的结果和日志。
 
 每个步骤需要指定 `kind` 和 `content`。没有入边的步骤可以并行执行；要按顺序执行，请在每个后续步骤中显式声明前置步骤。
 
@@ -303,7 +309,7 @@ res, err := c.ListTasks(ctx, client.ListTasksOptions{})
 | 功能 | 方法 |
 | --- | --- |
 | 任务 | `ListTasks`、`CreateTask`、`CreateTaskYAML`、`GetTask`、`ManageTask`、`DeleteTask`、`DumpTask` |
-| 步骤 | `ListSteps`、`GetStep`、`ManageStep`、`StepLog` |
+| 步骤 | `ListSteps`、`GetStep`、`ManageStep`、`StepLog`、`StepLogPage` |
 | 工作区 | `ListWorkspace`、`DownloadWorkspaceFile`、`DeleteWorkspace`；上传为 `UploadFile`、`CreateUpload`、`ResumeUpload`（tusd 断点续传） |
 | 服务 | `System`、`Version`、`Healthz`、`Heartbeat` |
 | 回调 | `Callback`（`/api/v1/callback`）、`ApprovalCallback`（`/api/v1/approval/callback`，上报审批结果） |
@@ -312,11 +318,11 @@ res, err := c.ListTasks(ctx, client.ListTasksOptions{})
 
 `Client` 的任务、步骤、工作区（上传除外）和服务方法是 JSON-RPC 调用，每次各建一条 WebSocket，调用结束即关闭；上传、回调和终端管理走 HTTP。需要在同一连接上连续调用时，用 `DialStream` 得到 `Stream`。`Stream` 有同名的任务、步骤、工作区和服务方法（`Heartbeat` 对应 `Stream.Ping`），另有：
 
-- `WatchEvents(ctx, since)`：订阅事件，`since` 为 0 表示从当前开始；断线重连后从最后收到的序号继续。事件类型是 `api/iproto` 中的 `iproto.EventKind` 常量，如 `iproto.EventFailed`。
+- `WatchEvents(ctx, since)`：订阅事件，`since` 为 0 表示从当前开始；自动重连时 SDK 携带最后收到的序号和服务启动标识续传。收到 `Event.Gap` 时可重新查询任务状态。事件类型是 `api/iproto` 中的 `iproto.EventKind` 常量，如 `iproto.EventFailed`。
 - `WatchSystem(ctx)`：订阅工作池大小和主机指标。
 - `ResizePool(ctx, size)`：调整工作池大小，只在 `Stream` 上提供。
 
-`StepLog` 的 `offset` 参数与 `step.log` 相同：传上次读到的最后一行行号即可获取增量。服务端不推送任务、步骤和日志，需要时轮询 `GetTask`、`StepLog`，或用 `WatchEvents` 触发刷新。
+`StepLog` 支持完整快照和按行号增量读取。`StepLogPage(ctx, task, step, offset)` 同时返回分页信息。从 `-1` 开始，将 `*page.NextOffset` 传给下一次调用，直到 `page.Done != nil && *page.Done`。旧版服务端缺少这两个字段时，使用最后一行行号续读，步骤到达终态且读到空页后停止。
 
 ```go
 stream, err := c.DialStream(ctx)

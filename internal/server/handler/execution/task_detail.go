@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -26,9 +27,9 @@ func (h *Handler) GetTask(w http.ResponseWriter, r *http.Request) {
 		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(errors.New("task does not exist")))
 		return
 	}
-	code, task, err := h.queryTask(taskName)
+	code, task, err := h.queryTask(r.Context(), taskName)
 	if err != nil {
-		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(err))
+		httpx.Send(w, r, api.WithCode[any](code).WithError(err))
 		return
 	}
 	w.Header().Set(iproto.XTaskState, task.State)
@@ -36,18 +37,19 @@ func (h *Handler) GetTask(w http.ResponseWriter, r *http.Request) {
 	httpx.Send(w, r, api.WithData(task).WithCode(code).WithMessage(task.Message))
 }
 
-func (h *Handler) queryTask(taskName string) (api.Code, *iproto.STaskRes, error) {
-	db := storage.Task(taskName)
-	var task *models.STask
-	var err error
-	task, err = db.Get()
+func (h *Handler) queryTask(ctx context.Context, taskName string) (api.Code, *iproto.STaskRes, error) {
+	db := h.store.Task(taskName)
+	task, err := db.GetContext(ctx)
+	if errors.Is(err, storage.ErrNotFound) {
+		return api.CodeNoData, nil, errors.New("task not found")
+	}
 	if err != nil {
 		slog.Error(
 			"task detail",
 			slog.String("task", taskName),
 			slog.Any("error", err),
 		)
-		return api.CodeFailed, nil, errors.New("task not found")
+		return api.CodeFailed, nil, errors.New("could not read task")
 	}
 
 	data := &iproto.STaskRes{
@@ -62,7 +64,11 @@ func (h *Handler) queryTask(taskName string) (api.Code, *iproto.STaskRes, error)
 			End:   task.ETimeStr(),
 		},
 	}
-	for _, env := range db.Env().List() {
+	envs, err := db.Env().Load(ctx)
+	if err != nil {
+		return api.CodeFailed, nil, err
+	}
+	for _, env := range envs {
 		data.Env = append(data.Env, &iproto.SEnv{
 			Name:   env.Name,
 			Value:  env.Value,
@@ -70,12 +76,12 @@ func (h *Handler) queryTask(taskName string) (api.Code, *iproto.STaskRes, error)
 		})
 	}
 
-	// Report the steps that are currently running.
-	steps := db.StepStateList(storage.All)
-	data.Count = int64(len(steps))
-	var groups = make(map[models.State][]string)
-	for name, state := range steps {
-		groups[state] = append(groups[state], name)
+	groups, err := db.StepCounts(ctx)
+	if err != nil {
+		return api.CodeFailed, nil, err
+	}
+	for _, count := range groups {
+		data.Count += count
 	}
 	data.Message = h.generateStateMessage(data.Message, groups)
 	return h.convertState(task.State.OrUnknown()), data, nil

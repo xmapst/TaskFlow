@@ -7,12 +7,11 @@ import (
 
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/httpx"
-	"github.com/xmapst/taskflow/internal/storage"
 )
 
 // DeleteTask 删除指定任务。
 // @Summary		删除
-// @Description	删除指定任务
+// @Description	仅允许删除已结束的任务。等待、运行或暂停中的任务需先终止。
 // @Tags		任务
 // @Produce		application/json,application/yaml
 // @Param		task path string true "任务名称"
@@ -37,15 +36,5 @@ func (h *Handler) DeleteTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) deleteTask(taskName string) error {
-	_, err := storage.Task(taskName).Get()
-	if err != nil {
-		slog.Error(
-			"task delete",
-			slog.String("task", taskName),
-			slog.Any("error", err),
-		)
-		return errors.New("task not found")
-	}
-	// No asynchronous name-only kill: a late control must not reach a replacement.
-	return storage.Task(taskName).ClearAll()
+	return h.store.Task(taskName).Remove()
 }

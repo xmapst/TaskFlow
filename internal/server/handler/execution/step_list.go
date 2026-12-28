@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -26,33 +27,43 @@ func (h *Handler) ListSteps(w http.ResponseWriter, r *http.Request) {
 		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(errors.New("task does not exist")))
 		return
 	}
-	code, list, err := h.querySteps(taskName)
+	code, list, err := h.querySteps(r.Context(), taskName)
+	if list == nil {
+		httpx.Send(w, r, api.WithCode[any](code).WithError(err))
+		return
+	}
 	httpx.Send(w, r, api.WithData(list).WithError(err).WithCode(code))
 }
 
-func (h *Handler) querySteps(taskName string) (code api.Code, data iproto.SStepsRes, err error) {
-	db := storage.Task(taskName)
-	task, err := db.Get()
+func (h *Handler) querySteps(ctx context.Context, taskName string) (code api.Code, data iproto.SStepsRes, err error) {
+	db := h.store.Task(taskName)
+	task, err := db.GetContext(ctx)
+	if errors.Is(err, storage.ErrNotFound) {
+		return api.CodeNoData, nil, errors.New("task not found")
+	}
 	if err != nil {
 		slog.Error(
 			"task get steps",
 			slog.String("task", taskName),
 			slog.Any("error", err),
 		)
-		return api.CodeNoData, nil, err
+		return api.CodeFailed, nil, errors.New("could not read task")
 	}
 
-	steps := db.StepList(storage.All)
+	steps, err := db.LoadStepsContext(ctx, storage.All)
+	if err != nil {
+		return api.CodeFailed, nil, err
+	}
 	if steps == nil {
 		return api.CodeNoData, nil, errors.New("steps not found")
 	}
 
 	// 用于分组和构建任务数据
-	var groups = make(map[models.State][]string)
+	var groups = make(map[models.State]int64)
 	stepList := make(iproto.SStepsRes, 0, len(steps))
 	for _, step := range steps {
 		state := step.State.OrUnknown()
-		groups[state] = append(groups[state], step.Name)
+		groups[state]++
 		res := &iproto.SStepRes{
 			Name:    step.Name,
 			State:   models.StateMap[step.State.OrUnknown()],

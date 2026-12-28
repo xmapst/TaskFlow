@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -32,18 +33,21 @@ func (h *Handler) GetStep(w http.ResponseWriter, r *http.Request) {
 		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(errors.New("step does not exist")))
 		return
 	}
-	code, step, err := h.queryStep(taskName, stepName)
+	code, step, err := h.queryStep(r.Context(), taskName, stepName)
 	if err != nil {
-		httpx.Send(w, r, api.WithCode[any](api.CodeNoData).WithError(err))
+		httpx.Send(w, r, api.WithCode[any](code).WithError(err))
 		return
 	}
 
 	httpx.Send(w, r, api.WithData(step).WithCode(code).WithMessage(step.Message))
 }
 
-func (h *Handler) queryStep(taskName, stepName string) (api.Code, *iproto.SStepRes, error) {
-	stepStorage := storage.Task(taskName).Step(stepName)
-	step, err := stepStorage.Get()
+func (h *Handler) queryStep(ctx context.Context, taskName, stepName string) (api.Code, *iproto.SStepRes, error) {
+	task := h.store.Task(taskName)
+	step, err := task.Step(stepName).GetContext(ctx)
+	if errors.Is(err, storage.ErrNotFound) {
+		return api.CodeNoData, nil, errors.New("step not found")
+	}
 	if err != nil {
 		slog.Error(
 			"step detail",
@@ -51,7 +55,7 @@ func (h *Handler) queryStep(taskName, stepName string) (api.Code, *iproto.SStepR
 			slog.String("step", stepName),
 			slog.Any("error", err),
 		)
-		return api.CodeFailed, nil, errors.New("step not found")
+		return api.CodeFailed, nil, errors.New("could not read step")
 	}
 	data := &iproto.SStepRes{
 		Name:        step.Name,
@@ -70,7 +74,10 @@ func (h *Handler) queryStep(taskName, stepName string) (api.Code, *iproto.SStepR
 		},
 	}
 	data.Routing = step.Routing.Data()
-	envs := stepStorage.Env().List()
+	envs, err := task.StepFor(step).Env().Load(ctx)
+	if err != nil {
+		return api.CodeFailed, nil, err
+	}
 	for _, env := range envs {
 		data.Env = append(data.Env, &iproto.SEnv{
 			Name:   env.Name,

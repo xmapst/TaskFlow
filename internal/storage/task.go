@@ -31,7 +31,32 @@ func (t *TaskStore) ids() ref {
 }
 
 func (t *TaskStore) Remove() error {
-	_, err := t.db.ExecContext(bg, "DELETE FROM t_task WHERE name = ?", t.taskName)
+	row, err := t.Get()
+	if errors.Is(err, ErrNotFound) {
+		return ErrTaskNotFound
+	}
+	if err != nil {
+		return err
+	}
+	result, err := t.db.ExecContext(bg, `DELETE FROM t_task WHERE id = ? AND state IN (?, ?, ?)`,
+		row.ID, models.StateStopped, models.StateFailed, models.StateSkipped)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrTaskActive
+	}
+	return nil
+}
+
+// DiscardSubmission compensates a rejected handoff. A stale rejection cannot
+// delete a replacement or work already started by a worker.
+func (t *TaskStore) DiscardSubmission(id uuid.UUID) error {
+	_, err := t.db.ExecContext(bg, "DELETE FROM t_task WHERE id = ? AND name = ? AND state = ?", id, t.taskName, models.StatePending)
 	return err
 }
 
@@ -46,6 +71,8 @@ func (t *TaskStore) Env() *EnvStore {
 func (t *TaskStore) Timeout() (time.Duration, error) {
 	return scalar[time.Duration](bg, t.db, "SELECT timeout FROM t_task WHERE name = ?", t.taskName)
 }
+
+var ErrTaskActive = errors.New("task is active or has changed; stop it before deleting")
 
 // ErrTaskNotFound indicates that no persisted task has the requested name.
 var ErrTaskNotFound = errors.New("task does not exist")
@@ -68,9 +95,13 @@ func (t *TaskStore) Workspace(ctx context.Context) (string, error) {
 
 // Get returns the task row, or ErrNotFound when the task does not exist.
 func (t *TaskStore) Get() (*models.STask, error) {
+	return t.GetContext(bg)
+}
+
+func (t *TaskStore) GetContext(ctx context.Context) (*models.STask, error) {
 	var res models.STask
 	var message sql.NullString
-	err := t.db.QueryRowContext(bg, `SELECT id, created_at, updated_at, name, workdir, timeout, cleanup,
+	err := t.db.QueryRowContext(ctx, `SELECT id, created_at, updated_at, name, workdir, timeout, cleanup,
 		message, state, old_state, s_time, e_time FROM t_task WHERE name = ? LIMIT 1`, t.taskName).
 		Scan(&res.ID, &res.CreatedAt, &res.UpdatedAt, &res.Name, &res.Workdir, &res.Timeout, &res.Cleanup,
 			&message, &res.State, &res.OldState, &res.STime, &res.ETime)
@@ -130,6 +161,10 @@ func (t *TaskStore) StepCreate(step *models.SStep) error {
 	if err := t.db.QueryRowContext(bg, owner.query+" LIMIT 1", owner.args...).Scan(&taskID); err != nil {
 		return fmt.Errorf("find task for step %q: %w", step.Name, err)
 	}
+	return insertStep(bg, t.db, taskID, step)
+}
+
+func insertStep(ctx context.Context, q queryer, taskID uuid.UUID, step *models.SStep) error {
 	now := time.Now()
 	step.ID, step.CreatedAt, step.UpdatedAt, step.TaskID = uuid.NewV7(), now, now, taskID
 	if step.Timeout == 0 {
@@ -145,7 +180,7 @@ func (t *TaskStore) StepCreate(step *models.SStep) error {
 	if step.Code != nil {
 		code = step.Code.Int64()
 	}
-	_, err := t.db.ExecContext(bg, `INSERT INTO t_step
+	_, err := q.ExecContext(ctx, `INSERT INTO t_step
 		(id, created_at, updated_at, task_id, name, "desc", kind, content, options, routing, retry_policy,
 		 timeout, message, state, old_state, code, s_time, e_time)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -184,27 +219,30 @@ func (t *TaskStore) StepNameList(str string) []string {
 	return res
 }
 
-func (t *TaskStore) StepStateList(str string) map[string]models.State {
-	where, args := t.stepFilter(str)
-	res := make(map[string]models.State)
-	rows, err := t.db.QueryContext(bg, "SELECT name, state FROM t_step WHERE "+where, args...)
+func (t *TaskStore) StepCounts(ctx context.Context) (map[models.State]int64, error) {
+	owner := t.ids()
+	rows, err := t.db.QueryContext(ctx, "SELECT state,COUNT(*) FROM t_step WHERE task_id IN "+owner.in()+" GROUP BY state", owner.args...)
 	if err != nil {
-		return res
+		return nil, err
 	}
 	defer rows.Close()
+	counts := make(map[models.State]int64)
 	for rows.Next() {
-		var name string
 		var state models.State
-		if err := rows.Scan(&name, &state); err != nil {
-			break
+		var count int64
+		if err := rows.Scan(&state, &count); err != nil {
+			return nil, err
 		}
-		res[name] = state
+		counts[state] = count
 	}
-	return res
+	return counts, rows.Err()
 }
 
-func (t *TaskStore) StepList(str string) models.SSteps {
+func (t *TaskStore) LoadSteps(str string) (models.SSteps, error) {
+	return t.LoadStepsContext(bg, str)
+}
+
+func (t *TaskStore) LoadStepsContext(ctx context.Context, str string) (models.SSteps, error) {
 	where, args := t.stepFilter(str)
-	res, _ := collect(bg, t.db, scanStep, "SELECT "+stepColumns+" FROM t_step WHERE "+where+" ORDER BY id ASC", args...)
-	return res
+	return collect(ctx, t.db, scanStep, "SELECT "+stepColumns+" FROM t_step WHERE "+where+" ORDER BY id ASC", args...)
 }

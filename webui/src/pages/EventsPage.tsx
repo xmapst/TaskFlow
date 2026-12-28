@@ -31,6 +31,7 @@ type LevelFilter = EventLevel | 'all'
 export function EventsPage(): JSX.Element {
   const navigate = useNavigate()
   const events = useEventStore((state) => state.events)
+  const hasGap = useEventStore((state) => state.hasGap)
   const live = useEventStore((state) => state.live)
   const paused = useEventStore((state) => state.paused)
   const setPaused = useEventStore((state) => state.setPaused)
@@ -156,6 +157,7 @@ export function EventsPage(): JSX.Element {
           <Radio value="error">错误</Radio>
         </Radio.Group>
       </>} right={<>
+        {hasGap && <span role="status">事件记录有缺口，请在任务详情核对状态</span>}
         <LiveBadge live={live} />
         <Button
           size="small"

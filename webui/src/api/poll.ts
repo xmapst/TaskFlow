@@ -23,28 +23,28 @@ export function isSettledCode(code: number | undefined): boolean {
 /**
  * 开始轮询。
  *
- * @param tick 每轮执行一次；返回 true 表示数据已稳定，不再继续
+ * @param tick 每轮执行一次；取消本次轮询时 signal 会中止，返回 true 表示数据已稳定
  * @param interval 两轮之间的间隔毫秒数
- * @returns 取消函数；取消后不会再有新的一轮，进行中的一轮需由调用方自行忽略
+ * @returns 取消函数；取消后不会再有新的一轮
  */
-export function startPoll(tick: () => Promise<boolean>, interval: number): () => void {
-  let disposed = false
+export function startPoll(tick: (signal: AbortSignal) => Promise<boolean>, interval: number): () => void {
+  const controller = new AbortController()
   let timer: number | undefined
 
   const run = async (): Promise<void> => {
     let stop = false
     try {
-      stop = await tick()
+      stop = await tick(controller.signal)
     } catch {
       // tick 自己负责记录错误；这里只保证轮询不因异常中断
     }
-    if (disposed || stop) return
+    if (controller.signal.aborted || stop) return
     timer = window.setTimeout(() => void run(), interval)
   }
 
   void run()
   return () => {
-    disposed = true
+    controller.abort()
     window.clearTimeout(timer)
   }
 }

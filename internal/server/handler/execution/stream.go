@@ -10,6 +10,8 @@ import (
 	"github.com/xmapst/taskflow/api/iproto"
 	"github.com/xmapst/taskflow/api/wsrpc"
 	"github.com/xmapst/taskflow/internal/config"
+	"github.com/xmapst/taskflow/internal/storage"
+	"github.com/xmapst/taskflow/pkg/tunny"
 )
 
 // streamTarget names the task and step a call addresses. Offset only applies to
@@ -41,6 +43,9 @@ func (h *Handler) callCreateTask(ctx *wsrpc.Context) (any, error) {
 	}
 	name, err := h.createTask(ctx, task, config.App.ExecTimeout)
 	if err != nil {
+		if errors.Is(err, tunny.ErrPoolBusy) {
+			return nil, &wsrpc.CodeError{Code: wsrpc.ServerBusy, Msg: tunny.ErrPoolBusy.Error()}
+		}
 		return nil, err
 	}
 	return &iproto.STaskCreateRes{Name: name, Count: int64(len(task.Step))}, nil
@@ -106,6 +111,9 @@ func (h *Handler) callDeleteTask(ctx *wsrpc.Context) (any, error) {
 		return nil, err
 	}
 	if err := h.deleteTask(req.Task); err != nil {
+		if errors.Is(err, storage.ErrTaskActive) || errors.Is(err, storage.ErrTaskNotFound) {
+			return nil, wsrpc.UserError(err)
+		}
 		slog.Error("operation failed", slog.Any("error", err))
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"sync"
 	"time"
@@ -98,8 +99,12 @@ func (s *StepStore) RetryPolicy() (*iproto.SRetryPolicy, error) {
 
 // Get returns the step row, or ErrNotFound when the step does not exist.
 func (s *StepStore) Get() (*models.SStep, error) {
+	return s.GetContext(bg)
+}
+
+func (s *StepStore) GetContext(ctx context.Context) (*models.SStep, error) {
 	where, args := s.where()
-	return scanStep(s.db.QueryRowContext(bg, "SELECT "+stepColumns+" FROM t_step WHERE "+where+" LIMIT 1", args...))
+	return scanStep(s.db.QueryRowContext(ctx, "SELECT "+stepColumns+" FROM t_step WHERE "+where+" LIMIT 1", args...))
 }
 
 // Update writes the fields of value that are set: a non-empty Message and the
