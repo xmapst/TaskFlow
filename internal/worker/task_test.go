@@ -35,7 +35,7 @@ func testWorker(t *testing.T) (*Worker, *models.STask, *sql.DB) {
 	t.Cleanup(w.Shutdown)
 	row := &models.STask{
 		Name: t.Name(), Workdir: "run",
-		STaskUpdate: models.STaskUpdate{State: new(models.StatePending)},
+		State: new(models.StatePending),
 	}
 	if err := store.TaskCreate(row); err != nil {
 		t.Fatal(err)
@@ -49,7 +49,7 @@ func TestSkippedStepSettlesWhileSiblingSuspended(t *testing.T) {
 	for _, name := range []string{"root", "skip", "hold"} {
 		step := &models.SStep{
 			Name: name, Kind: "mkdir", Content: "path: subdir",
-			SStepUpdate: models.SStepUpdate{State: new(models.StatePending)},
+			State: new(models.StatePending),
 		}
 		if name == "skip" {
 			step.Routing = models.NewJSONType(&iproto.SStepRouting{Edges: []iproto.SStepEdge{{Step: "root", Trigger: "failure"}}})
@@ -120,7 +120,7 @@ func TestTerminalWriteFailure(t *testing.T) {
 	store := w.store.Task(row.Name)
 	if err := store.StepCreate(&models.SStep{
 		Name: "mkdir", Kind: "mkdir", Content: "path: example",
-		SStepUpdate: models.SStepUpdate{State: new(models.StatePending)},
+		State: new(models.StatePending),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -187,9 +187,9 @@ func TestSetupFailurePreservesSharedWorkspace(t *testing.T) {
 	}
 	task := w.store.Task(row.Name)
 	step := &models.SStep{
-		Name:        "invalid",
-		Routing:     models.NewJSONType(&iproto.SStepRouting{Edges: []iproto.SStepEdge{{Step: "missing"}}}),
-		SStepUpdate: models.SStepUpdate{State: new(models.StatePending)},
+		Name:    "invalid",
+		Routing: models.NewJSONType(&iproto.SStepRouting{Edges: []iproto.SStepEdge{{Step: "missing"}}}),
+		State:   new(models.StatePending),
 	}
 	if err := task.StepCreate(step); err != nil {
 		t.Fatal(err)

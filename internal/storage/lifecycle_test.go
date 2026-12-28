@@ -39,10 +39,10 @@ func TestRecoveryAfterRestart(t *testing.T) {
 		}
 		store.Task(name).Step("stopped").Log().Write("saved")
 	}
-	if err := store.TaskCreate(&models.STask{Name: "legacy", STaskUpdate: models.STaskUpdate{State: new(models.StateFailed), Message: "original"}}); err != nil {
+	if err := store.TaskCreate(&models.STask{Name: "legacy", State: new(models.StateFailed), Message: "original"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Task("legacy").StepCreate(&models.SStep{Name: "waiting", SStepUpdate: models.SStepUpdate{State: new(models.StatePending)}}); err != nil {
+	if err := store.Task("legacy").StepCreate(&models.SStep{Name: "waiting", State: new(models.StatePending)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec("DROP INDEX idx_t_task_order"); err != nil {
@@ -128,7 +128,7 @@ func TestActiveTaskDeletion(t *testing.T) {
 func TestSubmissionRollbackAndRejection(t *testing.T) {
 	store := lifecycleStore(t, ":memory:")
 	env := models.SEnvs{{Name: "TOKEN", Value: "value", Secret: true}}
-	task := &models.STask{Name: "submission", STaskUpdate: models.STaskUpdate{State: new(models.StatePending)}}
+	task := &models.STask{Name: "submission", State: new(models.StatePending)}
 	steps := []StepDefinition{
 		{Step: &models.SStep{Name: "first"}, Env: env},
 		{Step: &models.SStep{Name: "second"}, Env: models.SEnvs{{Name: ""}}},

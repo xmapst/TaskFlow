@@ -46,7 +46,7 @@ func TestKillWaitsForStepRunner(t *testing.T) {
 			store := w.store.Task(row.Name)
 			if err := store.StepCreate(&models.SStep{
 				Name: "control", Kind: kind,
-				SStepUpdate: models.SStepUpdate{State: new(models.StatePending)},
+				State: new(models.StatePending),
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -150,7 +150,7 @@ func TestRetryOfRunnerDeadline(t *testing.T) {
 	if err := store.StepCreate(&models.SStep{
 		Name: "control", Kind: kind,
 		RetryPolicy: models.NewJSONType(&iproto.SRetryPolicy{MaxAttempts: 2, Interval: time.Millisecond}),
-		SStepUpdate: models.SStepUpdate{State: new(models.StatePending)},
+		State:       new(models.StatePending),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestResumeWriteFailureKeepsSchedulerSuspended(t *testing.T) {
 			w, row, db := testWorker(t)
 			if err := w.store.Task(row.Name).StepCreate(&models.SStep{
 				Name: "control", Kind: "mkdir",
-				SStepUpdate: models.SStepUpdate{State: new(models.StatePending)},
+				State: new(models.StatePending),
 			}); err != nil {
 				t.Fatal(err)
 			}

@@ -12,9 +12,23 @@ import (
 // Handler implements terminal and replay endpoints.
 type Handler struct {
 	ReplayDir string
+	auditor   *auditClient
 
 	mu       sync.Mutex
 	sessions map[string]*session
+}
+
+func NewHandler(replayDir, auditURL string, timeout time.Duration) (*Handler, error) {
+	h := &Handler{ReplayDir: replayDir}
+	if auditURL == "" {
+		return h, nil
+	}
+	auditor, err := newAuditClient(auditURL, timeout)
+	if err != nil {
+		return nil, err
+	}
+	h.auditor = auditor
+	return h, nil
 }
 
 func (h *Handler) addSession(s *session, remoteAddr string) string {

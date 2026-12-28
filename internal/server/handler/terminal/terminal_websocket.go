@@ -31,13 +31,22 @@ const terminalWSReadLimit = 3 << 20 // 3 MiB per inbound WebSocket message.
 // @Failure		426 {string} string "需要 WebSocket 升级请求"
 // @Router		/api/v1/terminal [get]
 func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
-	ws, err := websocket.Accept(w, r, nil)
+	policy, err := readCommandPolicy(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	options := &websocket.AcceptOptions{}
+	if policy != nil {
+		options.Subprotocols = []string{commandPolicySubprotocol}
+	}
+	ws, err := websocket.Accept(w, r, options)
 	if err != nil {
 		return
 	}
 	defer ws.CloseNow()
 	ws.SetReadLimit(terminalWSReadLimit)
-	s := &session{ws: ws}
+	s := &session{ws: ws, auditor: h.auditor, policy: policy}
 	s.ctx, s.cancel = context.WithTimeout(r.Context(), time.Hour)
 	defer s.cancel()
 
@@ -59,6 +68,7 @@ func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
 			_ = ws.Close(websocket.StatusInternalError, "terminal recording failed")
 			return
 		}
+		s.replayID = recording.id
 	}
 	if err := ws.Write(s.ctx, websocket.MessageText, bannerFrame(recording != nil)); err != nil {
 		slog.DebugContext(s.ctx, "WebShell banner failed", slog.Any("error", err))
@@ -67,7 +77,7 @@ func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	opts := []xterm.Option{xterm.WithCommandAuditor(h.auditCommand), xterm.WithFileAuditor(s.auditFile)}
+	opts := []xterm.Option{xterm.WithCommandAuditor(s.auditCommand), xterm.WithFileAuditor(s.auditFile)}
 	if cols, rows, ok := initialSize(r); ok {
 		opts = append(opts, xterm.WithSize(cols, rows))
 	}
@@ -124,26 +134,15 @@ func initialSize(r *http.Request) (cols, rows int16, ok bool) {
 }
 
 type session struct {
-	live   liveCast
-	id     string
-	info   iproto.WebShellSession
-	ctx    context.Context
-	cancel context.CancelFunc
-	ws     *websocket.Conn
-}
-
-func (h *Handler) auditCommand(_ context.Context, command string) (bool, error) {
-	slog.Info("auditor command", slog.String("input", command))
-	return true, nil
-}
-
-func (s *session) auditFile(event zmodem.FileAuditEvent) (allow bool, err error) {
-	slog.InfoContext(s.ctx, "WebShell ZMODEM file audit",
-		slog.String("session_id", s.id), slog.String("remote_addr", s.info.RemoteAddr),
-		slog.Uint64("transfer_id", event.TransferID), slog.String("direction", event.Direction),
-		slog.String("filename", event.Filename), slog.Int64("declared_size_bytes", event.DeclaredSize),
-		slog.Time("offered_at", event.OfferedAt), slog.String("outcome", string(event.Outcome)), slog.String("reason", event.Reason))
-	return true, nil
+	live     liveCast
+	id       string
+	info     iproto.WebShellSession
+	auditor  *auditClient
+	policy   *commandPolicy
+	replayID string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	ws       *websocket.Conn
 }
 
 func (s *session) keepAlive() {

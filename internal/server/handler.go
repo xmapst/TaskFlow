@@ -39,13 +39,17 @@ import (
 // @license.name	GPL-3.0
 // @license.url		https://github.com/xmapst/taskflow/blob/main/LICENSE
 func (p *Server) newHandler() (http.Handler, error) {
+	terminals, err := terminal.NewHandler(config.App.ReplayDir(), config.App.AuditURL, config.App.AuditTimeout)
+	if err != nil {
+		return nil, err
+	}
 	r := &routes{
 		mux:        http.NewServeMux(),
 		events:     &event.Handler{},
 		systems:    &system.Handler{},
 		tasks:      execution.NewHandler(storage.Default()),
 		workspaces: &workspace.Handler{WorkspaceDir: config.App.WorkspaceDir()},
-		terminals:  &terminal.Handler{ReplayDir: config.App.ReplayDir()},
+		terminals:  terminals,
 	}
 	mounts := []func(*routes) error{
 		p.mountFrontend,
