@@ -12,7 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-
+	
 	"github.com/distribution/reference"
 	"github.com/moby/moby/api/types/registry"
 )
@@ -57,14 +57,14 @@ type dockerCredential struct {
 // have sent. They come from the same places the CLI uses: DOCKER_AUTH_CONFIG,
 // the file under DOCKER_CONFIG (default ~/.docker/config.json), its
 // credHelpers/credsStore helpers, or `docker login`.
-func registryAuth(ctx context.Context, image string) (header, source string, err error) {
+func (d *Docker) registryAuth(ctx context.Context, image string) (header, source string, err error) {
 	named, err := reference.ParseNormalizedNamed(image)
 	if err != nil {
 		// The pull reports a malformed reference far better than we can.
 		return "", "", nil
 	}
 	host := normalizeRegistry(reference.Domain(named))
-	cfg, err := loadDockerConfig()
+	cfg, err := d.loadDockerConfig()
 	if err != nil {
 		return "", "", err
 	}
@@ -80,7 +80,7 @@ func registryAuth(ctx context.Context, image string) (header, source string, err
 	return base64.URLEncoding.EncodeToString(raw), source, nil
 }
 
-func loadDockerConfig() (*dockerConfig, error) {
+func (d *Docker) loadDockerConfig() (*dockerConfig, error) {
 	// DOCKER_AUTH_CONFIG replaces the config file entirely, as in the CLI; it is
 	// how a service gets credentials without a home directory.
 	if raw := os.Getenv("DOCKER_AUTH_CONFIG"); raw != "" {
@@ -199,14 +199,14 @@ func (a dockerAuth) authConfig() registry.AuthConfig {
 	// Docker config files without a credential store keep "user:password"
 	// base64-encoded in auth.
 	if auth.Username == "" && a.Auth != "" {
-		if user, pass, ok := decodeAuth(a.Auth); ok {
+		if user, pass, ok := a.decodeAuth(a.Auth); ok {
 			auth.Username, auth.Password = user, pass
 		}
 	}
 	return auth
 }
 
-func decodeAuth(s string) (user, pass string, ok bool) {
+func (a dockerAuth) decodeAuth(s string) (user, pass string, ok bool) {
 	raw, err := base64.StdEncoding.DecodeString(s)
 	if err != nil {
 		return "", "", false

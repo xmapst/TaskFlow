@@ -234,7 +234,7 @@ func (d *Docker) ensureImage(ctx context.Context, c *client.Client, spec Spec) e
 	} else if !cerrdefs.IsNotFound(err) {
 		return fmt.Errorf("docker inspect image %s: %w", spec.Image, err)
 	}
-	authHeader, source, err := registryAuth(ctx, spec.Image)
+	authHeader, source, err := d.registryAuth(ctx, spec.Image)
 	if err != nil {
 		return err
 	}
@@ -245,16 +245,16 @@ func (d *Docker) ensureImage(ctx context.Context, c *client.Client, spec Spec) e
 	}
 	pull, err := c.ImagePull(ctx, spec.Image, client.ImagePullOptions{RegistryAuth: authHeader})
 	if err != nil {
-		return pullError(spec.Image, source, err)
+		return d.pullError(spec.Image, source, err)
 	}
 	defer pull.Close()
 	last := map[string]string{}
 	for msg, err := range pull.JSONMessages(ctx) {
 		if err != nil {
-			return pullError(spec.Image, source, err)
+			return d.pullError(spec.Image, source, err)
 		}
 		if msg.Error != nil {
-			return pullError(spec.Image, source, errors.New(msg.Error.Message))
+			return d.pullError(spec.Image, source, errors.New(msg.Error.Message))
 		}
 		// Progress ticks repeat the same status; log it only when it changes.
 		if msg.Status == "" || last[msg.ID] == msg.Status {
@@ -272,14 +272,14 @@ func (d *Docker) ensureImage(ctx context.Context, c *client.Client, spec Spec) e
 
 // pullError adds the one hint that matters when a pull is refused: nothing was
 // configured, so the daemon asked anonymously and the registry said no.
-func pullError(image, source string, err error) error {
-	if source == "" && isAuthError(err) {
+func (d *Docker) pullError(image, source string, err error) error {
+	if source == "" && d.isAuthError(err) {
 		return fmt.Errorf("docker pull %s: %w (no credentials for this registry; run `docker login` on the host or set DOCKER_AUTH_CONFIG)", image, err)
 	}
 	return fmt.Errorf("docker pull %s: %w", image, err)
 }
 
-func isAuthError(err error) bool {
+func (d *Docker) isAuthError(err error) bool {
 	if cerrdefs.IsUnauthorized(err) || cerrdefs.IsPermissionDenied(err) {
 		return true
 	}
