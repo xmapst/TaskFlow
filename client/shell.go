@@ -37,11 +37,9 @@ func (c *Client) wsURL(path string, q url.Values) string {
 }
 
 func (c *Client) dialWS(ctx context.Context, path string, q url.Values) (*websocket.Conn, error) {
-	h := c.header.Clone()
-	h.Del("Origin") // the server allows missing Origin only
 	ws, resp, err := websocket.Dial(ctx, c.wsURL(path, q), &websocket.DialOptions{
 		HTTPClient: c.hc,
-		HTTPHeader: h,
+		HTTPHeader: c.header.Clone(),
 	})
 	if err != nil {
 		if resp != nil {

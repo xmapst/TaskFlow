@@ -9,6 +9,10 @@ import (
 	"github.com/coder/websocket/wsjson"
 )
 
+// BrowserSessionProtocol is selected when the embedded UI authenticates with
+// a session cookie and offers its CSRF proof in a separate protocol token.
+const BrowserSessionProtocol = "taskflow.session.v1"
+
 func Upgrade(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
 	// Use coder's default same-origin verification for browser connections.
 	return websocket.Accept(w, r, nil)

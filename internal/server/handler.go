@@ -6,6 +6,8 @@ import (
 	_ "net/http/pprof"
 	"runtime"
 
+	"github.com/coder/websocket"
+
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/httpx"
 	"github.com/xmapst/taskflow/api/iproto"
@@ -39,6 +41,14 @@ import (
 // @license.name	GPL-3.0
 // @license.url		https://github.com/xmapst/taskflow/blob/main/LICENSE
 func (p *Server) newHandler() (http.Handler, error) {
+	allow, err := middleware.NewIPAllowlist(config.App.AllowIPs, config.App.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
+	auth, err := middleware.NewAPIAuth(p.ctx, config.App.Token, allow)
+	if err != nil {
+		return nil, err
+	}
 	terminals, err := terminal.NewHandler(config.App.ReplayDir(), config.App.AuditURL, config.App.AuditTimeout)
 	if err != nil {
 		return nil, err
@@ -52,8 +62,6 @@ func (p *Server) newHandler() (http.Handler, error) {
 		terminals:  terminals,
 	}
 	mounts := []func(*routes) error{
-		p.mountFrontend,
-		p.mountProbes,
 		p.mountFiles,
 		p.mountRPC,
 		p.mountSystem,
@@ -67,15 +75,23 @@ func (p *Server) newHandler() (http.Handler, error) {
 			return nil, err
 		}
 	}
-	allow, err := middleware.NewIPAllowlist(config.App.AllowIPs, config.App.TrustedProxies)
-	if err != nil {
+	mux := http.NewServeMux()
+	if err := p.mountFrontend(mux); err != nil {
 		return nil, err
 	}
+	p.mountProbes(mux)
+	mux.Handle("/debug/pprof/", auth.Require(http.DefaultServeMux))
+	mux.Handle("/api/v1/", auth.Require(r.mux))
+	mux.HandleFunc("GET /api/v1/session", auth.SessionStatus)
+	if auth != nil {
+		mux.HandleFunc("POST /api/v1/session", auth.Login)
+		mux.Handle("DELETE /api/v1/session", auth.Require(http.HandlerFunc(auth.Logout)))
+	}
 	allow.Log()
-	return middleware.Wrap(r.mux, allow), nil
+	return middleware.Wrap(mux, allow), nil
 }
 
-// routes is what the mount functions share: the single mux every route lands
+// routes is what the API mount functions share: the single mux each API route lands
 // on, plus the handler instances those routes delegate to. Mounting one route
 // group in several places must not construct a second handler, so they are
 // built once here.
@@ -90,23 +106,21 @@ type routes struct {
 
 // mountFrontend serves the embedded web UI. HashRouter handles page paths in
 // the browser; the fragment never reaches Go.
-func (p *Server) mountFrontend(r *routes) error {
+func (p *Server) mountFrontend(mux *http.ServeMux) error {
 	ui, err := newFrontend()
 	if err != nil {
 		return err
 	}
-	r.mux.Handle("GET /{$}", ui)
-	r.mux.Handle("GET /assets/", ui)
+	mux.Handle("GET /{$}", ui)
+	mux.Handle("GET /assets/", ui)
 	return nil
 }
 
-// mountProbes registers service metadata, health probes and pprof.
-func (p *Server) mountProbes(r *routes) error {
-	r.mux.Handle("/debug/pprof/", http.DefaultServeMux)
-	r.mux.HandleFunc("GET /version", p.version)
-	r.mux.HandleFunc("GET /healthyz", p.healthyz)
-	r.mux.HandleFunc("GET /heartbeat", p.heartbeat)
-	return nil
+// mountProbes registers service metadata and health probes.
+func (p *Server) mountProbes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /version", p.version)
+	mux.HandleFunc("GET /healthyz", p.healthyz)
+	mux.HandleFunc("GET /heartbeat", p.heartbeat)
 }
 
 // mountFiles registers the tusd upload endpoints.
@@ -129,6 +143,10 @@ func (p *Server) mountRPC(r *routes) error {
 		return err
 	}
 	p.rpc = wsrpc.NewServer(router)
+	p.rpc.AcceptOptions = &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+		Subprotocols:       []string{httpx.BrowserSessionProtocol},
+	}
 	r.mux.Handle("GET /api/v1/ws", p.rpc)
 	return nil
 }

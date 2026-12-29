@@ -56,8 +56,9 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 }
 
 type Server struct {
-	Router *Router
-	Hub    Hub
+	Router        *Router
+	Hub           Hub
+	AcceptOptions *websocket.AcceptOptions
 }
 
 func NewServer(router *Router) *Server { return &Server{Router: router} }
@@ -67,7 +68,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "websocket router is not configured", http.StatusInternalServerError)
 		return
 	}
-	ws, err := websocket.Accept(w, r, nil)
+	ws, err := websocket.Accept(w, r, s.AcceptOptions)
 	if err != nil {
 		return
 	}

@@ -18,6 +18,9 @@
 //     [Client.ListSessions], [Client.DisconnectSession], [Client.ListReplays],
 //     [Client.OpenReplay] and [Client.WatchSession] administer them.
 //
+// For a server with shared-token authentication, pass [WithBearerToken] to
+// [New]. Leave the option out or supply an empty token for unauthenticated use.
+//
 // The task, step, workspace (except uploads) and service calls are JSON-RPC:
 // each dials a WebSocket of its own for that one call, and [Client.Call] does
 // the same for any method by name. Uploads, callbacks and terminal

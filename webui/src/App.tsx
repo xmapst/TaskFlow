@@ -33,11 +33,11 @@ const WebShellSessionsPage = lazy(() =>
   import('./pages/WebShellSessions').then((module) => ({ default: module.WebShellSessionsPage })),
 )
 
-export function App(): JSX.Element {
+export function App({ onLogout }: { onLogout?: (() => Promise<void>) | undefined }): JSX.Element {
   return (
     <HashRouter>
       <Routes>
-        <Route element={<AppShell />}>
+        <Route element={<AppShell onLogout={onLogout} />}>
           <Route path="/" element={<Navigate to="/tasks" replace />} />
           <Route
             path="/tasks"

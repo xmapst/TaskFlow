@@ -12,10 +12,10 @@ import (
 	"time"
 )
 
-// Wrap installs request logging, the client IP allowlist and origin checks
+// Wrap installs request logging and the client IP allowlist
 // around all registered routes. A nil allowlist disables IP filtering.
 func Wrap(mux http.Handler, allow *IPAllowlist) http.Handler {
-	next := allow.Middleware(SameOrigin(mux))
+	next := allow.Middleware(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := &statusWriter{ResponseWriter: w}

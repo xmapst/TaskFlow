@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/gaissmai/bart"
+	"github.com/pires/go-proxyproto"
 )
 
 // IPAllowlist is an immutable set of client networks allowed to reach the API.
@@ -44,8 +46,7 @@ func parseEntries(name string, entries []string) (*bart.Lite, int, error) {
 
 // NewIPAllowlist parses allow entries and trusted proxy entries, each either a
 // single IP ("10.0.0.1", "::1") or a CIDR ("192.168.0.0/16"). Blank entries
-// are skipped. No allow entries yields a nil allowlist, which disables
-// filtering.
+// are skipped. Without allow entries, only proxy trust is configured.
 //
 // Forwarded headers (X-Forwarded-For, X-Real-IP, CF-Connecting-IP,
 // True-Client-IP, X-Client-IP) are only honoured when the direct peer is in
@@ -55,12 +56,15 @@ func NewIPAllowlist(entries, trusted []string) (*IPAllowlist, error) {
 	if err != nil {
 		return nil, err
 	}
-	tr, _, err := parseEntries("trusted_proxies", trusted)
+	tr, trustedCount, err := parseEntries("trusted_proxies", trusted)
 	if err != nil {
 		return nil, err
 	}
-	if n == 0 {
+	if n == 0 && trustedCount == 0 {
 		return nil, nil
+	}
+	if n == 0 {
+		table = nil
 	}
 	return &IPAllowlist{table: table, trusted: tr}, nil
 }
@@ -86,7 +90,7 @@ func parseAllowEntry(s string) (netip.Prefix, error) {
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
-func (a *IPAllowlist) parseIP(s string) (netip.Addr, bool) {
+func parseIP(s string) (netip.Addr, bool) {
 	s = strings.TrimSpace(s)
 	if host, _, err := net.SplitHostPort(s); err == nil {
 		s = host
@@ -99,12 +103,39 @@ func (a *IPAllowlist) parseIP(s string) (netip.Addr, bool) {
 	return addr.Unmap().WithZone(""), true
 }
 
+type socketPeerKey struct{}
+
+// WithSocketPeer retains the actual peer when PROXY protocol can change
+// Request.RemoteAddr. It is called by http.Server.ConnContext.
+func WithSocketPeer(ctx context.Context, conn net.Conn) context.Context {
+	if conn, ok := conn.(*proxyproto.Conn); ok {
+		return context.WithValue(ctx, socketPeerKey{}, conn.Raw().RemoteAddr().String())
+	}
+	return ctx
+}
+
+func (a *IPAllowlist) isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	values := r.Header.Values("X-Forwarded-Proto")
+	if a == nil || len(values) != 1 || !strings.EqualFold(values[0], "https") {
+		return false
+	}
+	remote, ok := r.Context().Value(socketPeerKey{}).(string)
+	if !ok {
+		remote = r.RemoteAddr
+	}
+	peer, ok := parseIP(remote)
+	return ok && a.trusted.Lookup(peer)
+}
+
 // clientIP returns the address to authorize. It starts from the direct peer;
 // if that peer is a trusted proxy it is replaced by the client named in the
 // forwarded headers. ok is false when the peer is not an IP endpoint (Unix
 // socket, Windows named pipe).
 func (a *IPAllowlist) clientIP(r *http.Request) (addr netip.Addr, ok bool) {
-	peer, ok := a.parseIP(r.RemoteAddr)
+	peer, ok := parseIP(r.RemoteAddr)
 	if !ok {
 		return netip.Addr{}, false
 	}
@@ -113,7 +144,7 @@ func (a *IPAllowlist) clientIP(r *http.Request) (addr netip.Addr, ok bool) {
 	}
 	for _, h := range forwardedHeaders {
 		if v := r.Header.Get(h); v != "" {
-			if ip, ok := a.parseIP(v); ok {
+			if ip, ok := parseIP(v); ok {
 				return ip, true
 			}
 			// A trusted proxy sent garbage: fail closed rather than fall back
@@ -128,7 +159,7 @@ func (a *IPAllowlist) clientIP(r *http.Request) (addr netip.Addr, ok bool) {
 		hops = append(hops, strings.Split(v, ",")...)
 	}
 	for i, hop := range slices.Backward(hops) {
-		ip, ok := a.parseIP(hop)
+		ip, ok := parseIP(hop)
 		if !ok {
 			return netip.Addr{}, true
 		}
@@ -149,7 +180,7 @@ func (a *IPAllowlist) clientIP(r *http.Request) (addr netip.Addr, ok bool) {
 // always allowed. An unparseable forwarded address from a trusted proxy is
 // denied.
 func (a *IPAllowlist) Allows(r *http.Request) bool {
-	if a == nil {
+	if a == nil || a.table == nil {
 		return true
 	}
 	ip, ok := a.clientIP(r)
@@ -161,7 +192,7 @@ func (a *IPAllowlist) Allows(r *http.Request) bool {
 
 // Middleware rejects requests from addresses outside the allowlist with 403.
 func (a *IPAllowlist) Middleware(next http.Handler) http.Handler {
-	if a == nil {
+	if a == nil || a.table == nil {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,7 +209,7 @@ func (a *IPAllowlist) Middleware(next http.Handler) http.Handler {
 
 // Log records the active allowlist at startup.
 func (a *IPAllowlist) Log() {
-	if a == nil {
+	if a == nil || a.table == nil {
 		return
 	}
 	var list []string

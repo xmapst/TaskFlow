@@ -7,7 +7,7 @@
 
 import { type JSX, useCallback, useEffect, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
-import { Badge, Button, Tooltip } from '@arco-design/web-react'
+import { Badge, Button, Message, Tooltip } from '@arco-design/web-react'
 import { SystemInfoDialog } from './SystemInfoDialog'
 import { useThemeStore } from '@/store/theme'
 import { useEventStore } from '@/store/events'
@@ -45,7 +45,7 @@ const NAV_ITEMS: NavItem[] = [
 
 const COLLAPSE_KEY = 'aef-sidebar-collapsed'
 
-export function AppShell(): JSX.Element {
+export function AppShell({ onLogout }: { onLogout?: (() => Promise<void>) | undefined }): JSX.Element {
   const location = useLocation()
   const themeMode = useThemeStore((state) => state.mode)
   const toggleTheme = useThemeStore((state) => state.toggle)
@@ -58,6 +58,18 @@ export function AppShell(): JSX.Element {
 
   const [collapsed, setCollapsed] = useLocalCollapsed()
   const [systemOpen, setSystemOpen] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
+
+  async function logout(): Promise<void> {
+    if (!onLogout) return
+    setLoggingOut(true)
+    try {
+      await onLogout()
+    } catch {
+      Message.error('退出登录失败，请重试')
+      setLoggingOut(false)
+    }
+  }
 
   // 事件流全局常驻：切换页面不断开，否则会漏掉期间发生的事件
   useEffect(() => {
@@ -141,6 +153,7 @@ export function AppShell(): JSX.Element {
             </Tooltip>
 
             <Button size="small" type="secondary" onClick={() => setSystemOpen(true)}>系统信息</Button>
+            {onLogout && <Button size="small" type="secondary" loading={loggingOut} onClick={() => { void logout() }}>退出登录</Button>}
             <button
               type="button"
               className="shell__theme"

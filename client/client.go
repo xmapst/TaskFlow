@@ -51,9 +51,16 @@ func WithHeader(key, value string) Option {
 	return func(c *Client) { c.header.Add(key, value) }
 }
 
-// WithBearerToken sends "Authorization: Bearer <token>" with every request.
+// WithBearerToken sends a token on HTTP requests and WebSocket handshakes.
+// An empty token clears the Authorization header.
 func WithBearerToken(token string) Option {
-	return func(c *Client) { c.header.Set("Authorization", "Bearer "+token) }
+	return func(c *Client) {
+		if token == "" {
+			c.header.Del("Authorization")
+			return
+		}
+		c.header.Set("Authorization", "Bearer "+token)
+	}
 }
 
 // WithBasicAuth sends HTTP basic credentials with every request.

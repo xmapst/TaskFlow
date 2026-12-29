@@ -58,7 +58,7 @@ func (h *Handler) replayQuery(r *http.Request, key string, fallback, min, max in
 // @Param		offset query int false "跳过的条数" default(0)
 // @Success		200 {object} iproto.ReplayList
 // @Failure		400 {string} string "分页参数无效"
-// @Failure		403 {string} string "跨源请求被拒绝"
+// @Failure		403 {string} string "访问被拒绝"
 // @Failure		500 {string} string "无法读取录像"
 // @Router		/api/v1/terminal/replays [get]
 func (h *Handler) ListTerminalReplays(w http.ResponseWriter, r *http.Request) {
@@ -87,7 +87,7 @@ func (h *Handler) ListTerminalReplays(w http.ResponseWriter, r *http.Request) {
 // @Produce		application/x-ndjson
 // @Param		id path string true "录像 UUID"
 // @Success		200 {string} string "asciinema v2 NDJSON"
-// @Failure		403 {string} string "跨源请求被拒绝"
+// @Failure		403 {string} string "访问被拒绝"
 // @Failure		404 {string} string "录像不存在"
 // @Failure		500 {string} string "无法读取录像"
 // @Router		/api/v1/terminal/replays/{id} [get]

@@ -1,0 +1,39 @@
+.auth-gate {
+  display: grid;
+  min-height: 100dvh;
+  place-items: center;
+  padding: var(--sp-6);
+}
+
+.auth-gate__panel {
+  width: min(100%, 360px);
+  padding: var(--sp-6);
+  border: 1px solid var(--c-border-base);
+  border-radius: var(--r-lg);
+  background: var(--c-bg-surface);
+}
+
+.auth-gate__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-6);
+  color: var(--c-accent);
+
+  h1 {
+    margin: 0;
+    color: var(--c-text-primary);
+    font-size: var(--text-xl);
+  }
+}
+
+.auth-gate__panel form {
+  display: grid;
+  gap: var(--sp-3);
+}
+
+.auth-gate__error {
+  margin: 0;
+  color: var(--c-danger);
+  font-size: var(--text-sm);
+}

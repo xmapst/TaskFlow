@@ -36,6 +36,7 @@ TaskFlow 是一个跨平台任务编排与执行服务，通过 API 定义和运
 
 选项：
       --addr          服务监听地址（默认 tcp://127.0.0.1:2376）
+      --token         共享 API Token（默认空，不启用认证）
       --audit_url     WebShell 外部审计判定地址（默认空，外部审计放行）
       --audit_timeout 单次审计请求超时（默认 1s）
       --exec_timeout  默认执行超时（默认 24h）
@@ -99,6 +100,23 @@ git clone git@github.com:xmapst/taskflow.git
 cd taskflow
 make
 ```
+
+## 可选 API 认证
+
+省略 `--token` 或传入空值时沿用原有访问方式。启用时，通过启动参数传入随机生成的 Token。更换 Token 后重启服务。启动参数可能被能查看服务命令行的用户读取。
+
+```shell
+taskflow_token=$(openssl rand -hex 32)
+taskflow --token="$taskflow_token"
+```
+
+REST API、JSON-RPC WebSocket、WebShell、断点续传和外部审批回调都需要认证。脚本或 SDK 发送 `Authorization: Bearer <token>`，Go SDK 使用 `client.WithBearerToken(token)`。缺少或提供无效凭据时返回 HTTP 401。调试端点 `/debug/pprof/` 也要求 Bearer Token。`/healthyz`、`/heartbeat`、`/version` 及 Web UI 静态资源仍可直接访问。
+
+```shell
+curl -fsS -H "Authorization: Bearer $taskflow_token" http://127.0.0.1:2376/api/v1/task
+```
+
+浏览器打开 Web UI 后输入同一枚 Token。登录会创建有效期为 12 小时的 HttpOnly Cookie 会话，退出或服务重启后需重新登录。退出和会话过期会断开由该会话建立的实时连接。Cookie 会话的写请求和 WebSocket 握手还需携带登录后取得的会话凭据，Web UI 会自动发送。TaskFlow 不校验 `Origin`。由反向代理终止 TLS 时，将代理地址加入现有的 `--trusted_proxies`，由代理覆盖写入 `X-Forwarded-Proto: https` 并转发 WebSocket 升级请求。
 
 ## API 请求示例
 
@@ -298,7 +316,7 @@ step:
 
 ## Go 客户端
 
-`client` 包覆盖服务端的全部接口，用 `client.New(baseURL, opts...)` 创建。
+`client` 包覆盖服务端的全部接口，用 `client.New(baseURL, opts...)` 创建。`WithBearerToken(token)` 会为 HTTP 请求和 WebSocket 握手发送凭据。省略该选项或传入空字符串时，以无凭据方式连接。
 
 ```go
 c, err := client.New("http://localhost:2376", client.WithBearerToken(token))

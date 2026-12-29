@@ -20,6 +20,7 @@ type AppConfig struct {
 	Addr           string
 	AllowIPs       []string
 	TrustedProxies []string
+	Token          string
 	AuditURL       string
 	AuditTimeout   time.Duration
 	ExecTimeout    time.Duration
@@ -49,10 +50,11 @@ func (c *AppConfig) BindFlags(persistent, local *pflag.FlagSet) {
 	persistent.StringVar(&c.LogLevel, "log_level", c.LogLevel, "log level [debug,info,warn,error]")
 	persistent.StringVar(&c.SelfURL, "self_url", c.SelfURL, "self-update URL")
 	local.StringVar(&c.Addr, "addr", c.Addr, "listening address")
+	local.StringVar(&c.Token, "token", c.Token, "shared API bearer token (empty disables authentication)")
 	local.StringVar(&c.AuditURL, "audit_url", c.AuditURL, "WebShell command and ZMODEM file decision URL (HTTP POST, empty disables remote checks)")
 	local.DurationVar(&c.AuditTimeout, "audit_timeout", c.AuditTimeout, "timeout for each WebShell audit decision")
 	local.StringSliceVar(&c.AllowIPs, "allow_ips", c.AllowIPs, "client IP allowlist: comma-separated IPs or CIDRs (e.g. 10.0.0.1,192.168.0.0/16); empty allows all. Unix socket and named pipe clients are not filtered.")
-	local.StringSliceVar(&c.TrustedProxies, "trusted_proxies", c.TrustedProxies, "reverse proxy / load balancer IPs/CIDRs that are trusted to report the real client address: their PROXY protocol header and their X-Forwarded-For, X-Real-IP, CF-Connecting-IP, True-Client-IP and X-Client-IP headers are honoured (used by allow_ips and the access log); the same information from any other peer is ignored.")
+	local.StringSliceVar(&c.TrustedProxies, "trusted_proxies", c.TrustedProxies, "trusted reverse proxy / load balancer IPs or CIDRs for PROXY protocol, forwarded client addresses, and X-Forwarded-Proto")
 	local.DurationVar(&c.ExecTimeout, "exec_timeout", c.ExecTimeout, "maximum task execution time")
 	local.IntVar(&c.PoolSize, "pool_size", c.PoolSize, "initial worker pool size")
 }

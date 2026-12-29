@@ -5,6 +5,7 @@ import { useThemeStore, type ThemeMode } from '@/store/theme'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WS } from '@/config/endpoints'
+import { sessionProtocols } from '@/api/session'
 import { terminalZmodem, type TransferState } from '@/utils/terminalZmodem'
 import { browserSave, streamDownload } from '@/utils/terminalDownload'
 import { terminalInputChunks } from '@/utils/terminalInput'
@@ -25,7 +26,7 @@ function openTerminal(host: HTMLDivElement, update: (state: TransferState) => vo
   // Fit before connecting so the PTY and the recording header start at the real size.
   const fitVisible = () => { if (host.clientWidth && host.clientHeight) fit.fit() }
   fitVisible()
-  const ws = new WebSocket(WS.terminal(term))
+  const ws = new WebSocket(WS.terminal(term), sessionProtocols())
   const debugEnabled = new URLSearchParams(window.location.search).get('zmodem_debug') === '1'
   const debug = (event: string, fields?: Record<string, string | number | boolean>) => {
     if (debugEnabled) console.info('[WebShell ZMODEM]', event, fields ?? {})

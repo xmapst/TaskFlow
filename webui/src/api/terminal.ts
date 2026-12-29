@@ -6,6 +6,7 @@
  */
 
 import { API } from '@/config/endpoints'
+import { sessionHeaders } from './session'
 
 export interface WebShellSession {
   id: string
@@ -50,7 +51,7 @@ export function listSessions(signal?: AbortSignal): Promise<WebShellSession[]> {
 
 /** 强制断开会话；会话已经不存在时抛出 status 为 404 的 TerminalHttpError */
 export async function disconnectSession(id: string): Promise<void> {
-  const response = await fetch(API.terminalSession(id), { method: 'DELETE' })
+  const response = await fetch(API.terminalSession(id), { method: 'DELETE', headers: sessionHeaders() })
   if (!response.ok) throw await failure(response)
 }
 

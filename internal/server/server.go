@@ -13,6 +13,7 @@ import (
 	"github.com/xmapst/taskflow/api"
 	"github.com/xmapst/taskflow/api/wsrpc"
 	"github.com/xmapst/taskflow/internal/config"
+	"github.com/xmapst/taskflow/internal/server/middleware"
 	"github.com/xmapst/taskflow/pkg/xnet/listener"
 	"github.com/xmapst/taskflow/pkg/xnet/sockets"
 )
@@ -47,6 +48,7 @@ func (p *Server) Start() error {
 		ReadHeaderTimeout: 120 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    15 << 20, // 15MB
+		ConnContext:       middleware.WithSocketPeer,
 		BaseContext: func(_ net.Listener) context.Context {
 			return p.ctx
 		},

@@ -1,5 +1,6 @@
 import type { ResponseCode } from '@/types/api'
 import { WS } from '@/config/endpoints'
+import { sessionProtocols } from './session'
 
 const RETRY_BASE = 1_000
 const MAX_RETRY_DELAY = 15_000
@@ -218,7 +219,7 @@ export class StreamClient {
 
     let socket: WebSocket
     try {
-      socket = new WebSocket(this.url)
+      socket = new WebSocket(this.url, sessionProtocols())
     } catch {
       this.scheduleRetry()
       return

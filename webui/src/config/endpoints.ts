@@ -32,6 +32,7 @@ const seg = (value: string): string => encodeURIComponent(value)
 
 /** HTTP 接口端点：工作目录、tus 上传、系统类接口，以及终端的会话与录像 */
 export const API = {
+  session: (): string => `${API_V1}/session`,
   workspace: (task: string): string => `${API_V1}/task/${seg(task)}/workspace`,
 
   /** tus 断点续传端点，由 internal/server/handler.go 挂载 */

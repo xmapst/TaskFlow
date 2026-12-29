@@ -2,6 +2,7 @@
 
 import * as tus from 'tus-js-client'
 import { API } from '@/config/endpoints'
+import { sessionHeaders } from './session'
 
 export type UploadStatus = 'waiting' | 'uploading' | 'paused' | 'error' | 'success'
 
@@ -64,6 +65,7 @@ export class UploadTask {
 
     return new tus.Upload(this.file, {
       endpoint: API.fileUpload(),
+      headers: sessionHeaders(),
       chunkSize: this.config.chunkSizeMB * 1024 * 1024,
       parallelUploads: this.config.parallelUploads,
       retryDelays: [0, 1_000, 3_000, 5_000, 10_000],

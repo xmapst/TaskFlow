@@ -12,7 +12,7 @@ import (
 // @Tags		终端
 // @Produce		json
 // @Success		200 {array} iproto.WebShellSession
-// @Failure		403 {string} string "跨源请求被拒绝"
+// @Failure		403 {string} string "访问被拒绝"
 // @Router		/api/v1/terminal/sessions [get]
 func (h *Handler) ListWebShellSessions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -27,7 +27,7 @@ func (h *Handler) ListWebShellSessions(w http.ResponseWriter, r *http.Request) {
 // @Tags		终端
 // @Param		id path string true "会话 ID"
 // @Success		204
-// @Failure		403 {string} string "跨源请求被拒绝"
+// @Failure		403 {string} string "访问被拒绝"
 // @Failure		404 {string} string "会话不存在"
 // @Router		/api/v1/terminal/sessions/{id} [delete]
 func (h *Handler) DisconnectWebShell(w http.ResponseWriter, r *http.Request) {

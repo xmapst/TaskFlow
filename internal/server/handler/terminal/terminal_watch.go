@@ -104,7 +104,7 @@ func (l *liveCast) close() {
 // @Produce		application/x-ndjson
 // @Param		id path string true "会话 ID"
 // @Success		200 {string} string "asciinema v2 NDJSON"
-// @Failure		403 {string} string "跨源请求被拒绝"
+// @Failure		403 {string} string "访问被拒绝"
 // @Failure		404 {string} string "会话不存在"
 // @Failure		503 {string} string "会话已结束或观看人数已满"
 // @Router		/api/v1/terminal/sessions/{id}/watch [get]

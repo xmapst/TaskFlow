@@ -228,8 +228,24 @@ type stagingRun struct {
 
 func (s *uploadStaging) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	run := new(stagingRun)
+	if r.Method == http.MethodPost {
+		w = uploadLocationWriter{w}
+	}
 	s.next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), stagingKey{}, run)))
 	run.sweep(s.root)
+}
+
+type uploadLocationWriter struct{ http.ResponseWriter }
+
+func (w uploadLocationWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w uploadLocationWriter) WriteHeader(status int) {
+	// tusd builds an absolute Location using the backend scheme. Keep the
+	// upload on the original origin when a proxy terminates HTTPS.
+	if location, err := url.Parse(w.Header().Get("Location")); err == nil && location.IsAbs() {
+		w.Header().Set("Location", location.RequestURI())
+	}
+	w.ResponseWriter.WriteHeader(status)
 }
 
 func (run *stagingRun) add(ids ...string) {

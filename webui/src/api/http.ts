@@ -2,6 +2,7 @@
 
 import type { ApiResponse, ResponseCode } from '@/types/api'
 import { CODE, isSuccessCode } from '@/constants/state'
+import { sessionHeaders } from './session'
 
 /** 业务错误：HTTP 通了但 code 非 0 */
 export class ApiError extends Error {
@@ -107,7 +108,11 @@ async function requestResponse(url: string, options: RequestOptions = {}): Promi
   } = options
 
   const target = query ? appendQuery(url, query) : url
-  const headers: Record<string, string> = { Accept: 'application/json', ...extraHeaders }
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(method !== 'GET' ? sessionHeaders() : {}),
+    ...extraHeaders,
+  }
   let body: BodyInit | undefined
 
   if (form) {

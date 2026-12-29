@@ -12,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/xmapst/taskflow/api/httpx"
 	"github.com/xmapst/taskflow/api/iproto"
 	"github.com/xmapst/taskflow/pkg/xterm"
 	"github.com/xmapst/taskflow/pkg/xterm/zmodem"
@@ -19,7 +20,7 @@ import (
 
 const terminalWSReadLimit = 3 << 20 // 3 MiB per inbound WebSocket message.
 
-// OpenTerminal upgrades a WebShell connection. Istio handles authentication and authorization.
+// OpenTerminal upgrades a WebShell connection after the server middleware runs.
 // @Summary		连接 WebShell
 // @Description	通过 WebSocket 连接终端。可用查询参数 cols、rows（各 1 至 1000）指定初始尺寸，缺省或无效时为 80x24。普通二进制帧传输终端数据，客户端使用 JSON 文本帧（cols、rows）调整尺寸。服务端宣布 {"zmodem":true}，随后发送会话须知 {"banner":"本次会话正在录像，输入的命令会逐条记入审计"}（未启用录像时文案为“未录像”）；ZMODEM 帧会经过 PTY 交给 Shell 中的 rz/sz 程序；协议流由终端审计过滤器识别并从录像文本中剔除。
 // @Tags		终端
@@ -27,7 +28,8 @@ const terminalWSReadLimit = 3 << 20 // 3 MiB per inbound WebSocket message.
 // @Param		rows query int false "初始行数（1 至 1000）"
 // @Success		101 "WebSocket 升级成功"
 // @Failure		400 {string} string "WebSocket 握手参数无效"
-// @Failure		403 {string} string "WebSocket Origin 校验失败"
+// @Failure		401 {string} string "认证失败"
+// @Failure		403 {string} string "访问被拒绝"
 // @Failure		426 {string} string "需要 WebSocket 升级请求"
 // @Router		/api/v1/terminal [get]
 func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
@@ -36,9 +38,12 @@ func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	options := &websocket.AcceptOptions{}
+	options := &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+		Subprotocols:       []string{httpx.BrowserSessionProtocol},
+	}
 	if policy != nil {
-		options.Subprotocols = []string{commandPolicySubprotocol}
+		options.Subprotocols = append([]string{commandPolicySubprotocol}, options.Subprotocols...)
 	}
 	ws, err := websocket.Accept(w, r, options)
 	if err != nil {
