@@ -51,12 +51,14 @@ func (e *echoScreen) notify() {
 	}
 }
 
-func (e *echoScreen) resize(cols int16) {
+func (e *echoScreen) resize(cols int16) uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.cols = int(cols)
 	e.layout++
-	e.signal()
+	// A size change can wake waiters but does not provide fresh PTY echo.
+	e.notify()
+	return e.layout
 }
 
 func (e *echoScreen) reset() {

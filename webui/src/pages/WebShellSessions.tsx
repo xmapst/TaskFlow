@@ -28,13 +28,15 @@ function LiveTerminal({ session }: { session: Session }) {
       if (typeof cols === 'number' && typeof rows === 'number' && Number.isInteger(cols) && Number.isInteger(rows) &&
           cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000 && cols * rows <= 150_000) term.resize(cols, rows)
     }
-    // 串行写入：事件帧是连续到达的，终端解析必须保持顺序
+    const controller = new AbortController()
+    // 写入完成后才能调整尺寸，避免旧输出按新尺寸换行。
     let pending = Promise.resolve()
-    const write = (text: string) => {
-      pending = pending.then(() => new Promise<void>((resolve) => term.write(text, () => resolve())))
+    const enqueue = (apply: () => void | Promise<void>) => {
+      pending = pending.then(() => {
+        if (!controller.signal.aborted) return apply()
+      })
     }
     // NDJSON 流：首个非空行是录像头，之后每行一个 asciinema v2 事件；空行是保活
-    const controller = new AbortController()
     let started = false
     const onLine = (line: string) => {
       if (!line.trim()) return
@@ -53,11 +55,12 @@ function LiveTerminal({ session }: { session: Session }) {
         return
       }
       if (!Array.isArray(event) || typeof event[2] !== 'string') return
+      const value: string = event[2]
       if (event[1] === 'r') {
-        const size = /^(\d{1,4})x(\d{1,4})$/.exec(event[2])
-        if (size) resize(Number(size[1]), Number(size[2]))
+        const size = /^(\d{1,4})x(\d{1,4})$/.exec(value)
+        if (size) enqueue(() => resize(Number(size[1]), Number(size[2])))
       } else if (event[1] === 'o') {
-        write(event[2])
+        enqueue(() => new Promise<void>((resolve) => term.write(value, () => resolve())))
       }
     }
     watchSession(session.id, onLine, controller.signal).then(

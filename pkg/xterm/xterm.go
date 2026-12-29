@@ -111,8 +111,8 @@ func WithRecording(w io.Writer) Option {
 	return func(cfg *sessionConfig) { cfg.recording = w }
 }
 
-// WithCommandAuditor checks echo-verified commands before submitting them. A nil
-// auditor leaves ordinary input unfiltered.
+// WithCommandAuditor checks echo-verified commands before completion and
+// submission. A nil auditor leaves ordinary input unfiltered.
 func WithCommandAuditor(check CommandAuditor) Option {
 	return func(cfg *sessionConfig) { cfg.commandAudit = check }
 }

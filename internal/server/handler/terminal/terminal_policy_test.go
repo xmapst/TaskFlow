@@ -3,6 +3,7 @@ package terminal
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/xmapst/taskflow/pkg/xterm/parser"
 )
 
 func TestRejectMalformedCommandPolicyHandshake(t *testing.T) {
@@ -50,12 +53,25 @@ func TestWebShellFiltersCommandsBeforeExecution(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	h := &Handler{}
+	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request auditRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid audit request", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"allow": request.Command != "echo 远程"})
+	}))
+	defer platform.Close()
+	h, err := NewHandler("", platform.URL, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewServer(http.HandlerFunc(h.OpenTerminal))
 	defer server.Close()
 	header := http.Header{}
 	header.Set(commandPolicyHeader, base64.RawURLEncoding.EncodeToString([]byte(`{
-		"allow":["^echo (allowed|denied)$"],"deny":["^echo denied$"]
+		"allow":["^echo (allowed|denied|远程)$","^ls$"],"deny":["^echo denied$","^ls$"]
 	}`)))
 	ws, _, err := websocket.Dial(ctx, server.URL+"?cols=100&rows=24", &websocket.DialOptions{
 		HTTPHeader:   header,
@@ -69,6 +85,7 @@ func TestWebShellFiltersCommandsBeforeExecution(t *testing.T) {
 		t.Fatalf("node selected subprotocol %q", ws.Subprotocol())
 	}
 	var output strings.Builder
+	var screen parser.Screen
 	readUntil := func(want string) {
 		t.Helper()
 		start := output.Len()
@@ -79,21 +96,48 @@ func TestWebShellFiltersCommandsBeforeExecution(t *testing.T) {
 			}
 			if kind == websocket.MessageBinary {
 				output.Write(data)
+				screen.Feed(data)
 			}
 		}
 	}
-	writeCommand := func(command string) {
+	writeInput := func(keys string) {
 		t.Helper()
-		if err := ws.Write(ctx, websocket.MessageBinary, []byte(command+"\r")); err != nil {
+		if err := ws.Write(ctx, websocket.MessageBinary, []byte(keys)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	readDenial := func(command string) {
+		t.Helper()
+		const denied = "Command blocked by policy."
+		readUntil(denied)
+		line, col, row, _, ready := screen.EchoLine()
+		if !ready || line != "$ " || col != 2 {
+			t.Fatalf("after denial: cursor at column %d on line %q (ready=%t), output %q", col, line, ready, output.String())
+		}
+		if row < 2 || screen.Rows[row-2].String() != denied {
+			t.Fatalf("denial did not occupy the line above the prompt: %q", output.String())
+		}
+		if row < 3 || screen.Rows[row-3].String() != "$ "+command {
+			t.Fatalf("denied input %q is missing above the notice: %q", command, output.String())
+		}
+	}
 	readUntil("$ ")
-	writeCommand("echo denied")
-	readUntil("Command blocked by policy.")
-	writeCommand("echo other")
-	readUntil("Command blocked by policy.")
-	writeCommand("echo allowed")
+	writeInput("echo denied\r")
+	readDenial("echo denied")
+	writeInput("echo other\r")
+	readDenial("echo other")
+	writeInput("ls ")
+	readUntil("ls ")
+	writeInput("\t")
+	readDenial("ls ")
+	writeInput("echo 远程\t")
+	readDenial("echo 远程")
+	writeInput("echo allowed")
+	readUntil("echo allowed")
+	if err := ws.Write(ctx, websocket.MessageText, []byte(`{"cols":96,"rows":23}`)); err != nil {
+		t.Fatal(err)
+	}
+	writeInput("\r")
 	readUntil("\nallowed\n")
 	lines := strings.ReplaceAll(output.String(), "\r", "\n")
 	for _, blocked := range []string{"denied", "other"} {

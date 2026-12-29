@@ -395,7 +395,7 @@ WebShell 使用单个工作区，最多支持 4 个独立终端分屏。点击�
 taskflow --audit_url=https://audit.example.com/decision --audit_timeout=1s
 ```
 
-TaskFlow 在提交经回显校验的命令前、转发每个 ZMODEM 文件提议前，向同一地址发送一次 HTTP POST，使用 `Content-Type: application/json`。例如执行 `sz report.txt` 时，先判定命令，随后判定文件提议。
+TaskFlow 在提交经回显校验的命令前、按 Tab 补全已输入的命令前，以及转发每个 ZMODEM 文件提议前，向同一地址发送一次 HTTP POST，使用 `Content-Type: application/json`。例如执行 `sz report.txt` 时，先判定命令，随后判定文件提议。
 
 ```json
 {
@@ -426,7 +426,7 @@ TaskFlow 在提交经回显校验的命令前、转发每个 ZMODEM 文件提议
 
 每次判定有独立的 `event_id`。启用录像时还会携带 `replay_id`。`remote_addr` 来自连接的 `r.RemoteAddr`，经过代理时可能是代理地址。文件方向 `upload` 表示浏览器向终端上传，`download` 表示终端向浏览器下载。后续传输结果只记录在本地日志中。
 
-平台返回 HTTP 200 和 JSON 对象 `{"allow":true}` 时放行，返回 `{"allow":false}` 时拒绝。请求超时、连接失败、非 200 响应、响应超过 8 KiB 或 JSON 无效（包括缺少布尔字段 `allow`）均按拒绝处理。TaskFlow 禁止重定向。如果会话还设置了命令策略，提交命令也必须通过该策略。命令被拒绝时终端显示 `Command blocked by policy.`，用户可以继续输入。
+平台返回 HTTP 200 和 JSON 对象 `{"allow":true}` 时放行，返回 `{"allow":false}` 时拒绝。请求超时、连接失败、非 200 响应、响应超过 8 KiB 或 JSON 无效（包括缺少布尔字段 `allow`）均按拒绝处理。TaskFlow 禁止重定向。如果会话还设置了命令策略，补全和提交都必须通过该策略。Tab 判定使用当前已输入的内容，回车时会重新判定补全后的命令。空提示符上的 Tab 不触发补全。命令被拒绝时，终端保留已显示的输入，显示 `Command blocked by policy.` 并返回提示符。
 
 上传和下载均在转发 `ZFILE` 文件头和元数据之前调用 `FileOffered` 审计回调。回调拒绝或报错时，该文件的提议不会到达接收方，当前终端会话会结束。未配置外部审计地址时，内置回调允许通过校验的文件提议。文件名和大小由发送方声明，不能代替文件系统权限检查。
 

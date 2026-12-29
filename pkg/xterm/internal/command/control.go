@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/mattn/go-runewidth"
@@ -20,13 +21,14 @@ func (f *Control) cancelCommandByte() byte {
 }
 
 const (
-	commandDenied = "\r\nCommand blocked by policy.\r\n"
-	unknownInput  = "\r\nCannot verify the command from terminal echo; clear the line and try again.\r\n"
-	tabEchoWait   = "\a" // Signal the withheld Enter without moving the shell's cursor.
+	commandDenied = "Command blocked by policy."
+	unknownInput  = "Cannot verify the command from terminal echo; clear the line and try again."
+	tabEchoWait   = "\a" // Signal an unverified completion or submission without moving the cursor.
 )
 
-// Auditor decides whether to submit an echo-verified command. An error allows
-// submission only if the session is active and the echo still verifies.
+// Auditor decides whether to submit or complete an echo-verified command.
+// An error blocks completion. For submission, an error allows it only if the
+// session is active and the echo still verifies.
 type Auditor func(ctx context.Context, command string) (allow bool, err error)
 
 // Interceptor selects a local action for an audited, echo-verified command.
@@ -73,7 +75,13 @@ func (f *Control) ObserveOutput(data []byte) {
 
 // Resize updates the command screen width.
 func (f *Control) Resize(cols int16) {
-	f.echo.resize(cols)
+	layout := f.echo.resize(cols)
+	// Keep the anchor when the exact input can still be verified on the
+	// same row and fits at both widths.
+	if f.anchored && f.prompt.layout == layout-1 && !f.edited && !f.unknown && !f.paste && f.escLen == 0 &&
+		utf8.Valid(f.line) && runewidth.StringWidth(f.prompt.text+string(f.line)) < min(f.prompt.cols, int(cols)) {
+		f.prompt.layout, f.prompt.cols = layout, int(cols)
+	}
 }
 
 func (f *Control) promptReady(r echoRow) bool {
@@ -91,6 +99,73 @@ func (f *Control) interactive(r echoRow) bool {
 func (f *Control) anchor(r echoRow) {
 	f.prompt, f.anchored = r, true
 	f.needPrompt, f.canInteract = false, false
+	f.tabbed = false
+}
+
+func (f *Control) expectPrompt(current echoRow) {
+	if f.anchored {
+		f.priorPrompt = f.prompt
+	} else if f.promptReady(current) {
+		f.priorPrompt = current
+	}
+	f.promptAfter = current.revision
+	f.needPrompt = true
+}
+
+func (f *Control) waitForCommand(ctx context.Context, allowEmpty bool) (echoRow, bool) {
+	return f.echo.wait(ctx, func(r echoRow) bool {
+		cmd, valid := r.commandAfter(f.relocatePrompt(r))
+		if !valid || (r.revision <= f.lastWrite && !f.tabBell(r)) {
+			return false
+		}
+		if f.edited {
+			return allowEmpty || strings.TrimSpace(cmd) != ""
+		}
+		return cmd == string(f.line)
+	})
+}
+
+func (f *Control) reject(ctx context.Context, message string, send, notice func([]byte) error) error {
+	current, _ := f.echo.read()
+	if f.anchored || f.needPrompt {
+		f.expectPrompt(current)
+	}
+	f.canInteract = false
+	cancelByte := f.cancelCommandByte()
+	if message == unknownInput || (f.anchored && f.edited) {
+		// Ctrl+U may clear only the text before a moved cursor.
+		cancelByte = 3
+	}
+	f.resetLine()
+	if err := send([]byte{cancelByte}); err != nil {
+		return err
+	}
+	// Wait for the shell's redraw before changing the visible cursor row.
+	prompt, ok := f.echo.wait(ctx, func(r echoRow) bool {
+		return r.revision > current.revision && f.promptReady(r)
+	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !ok {
+		return notice([]byte("\r\n" + message + "\r\n"))
+	}
+	text := "\r\x1b[2K"
+	if current.ready && current.y == prompt.y && current.breaks == prompt.breaks && current.text != prompt.text {
+		// An in-place redraw erased the entered line. Preserve its visible
+		// text in the transcript before adding the notice and the new prompt.
+		text += displayText(current.text) + "\r\n"
+	}
+	return notice([]byte(text + message + "\r\n" + displayText(prompt.text)))
+}
+
+func displayText(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, text)
 }
 
 // tabBell matches a no-op completion on a row that was already verified before Tab.
@@ -119,10 +194,10 @@ func (f *Control) relocatePrompt(r echoRow) echoRow {
 // ("Display all N possibilities? (y or n)") or paging a completion list
 // ("--More--"). Keys then answer bash instead of editing a command line, so they
 // must be forwarded verbatim. Keys bash rejects only ring the bell, leaving the
-// question on screen, so the row alone decides; it changes once bash accepts one.
-// The question must be on a row after the anchored prompt.
+// question on screen. The question must follow an authorized Tab and appear
+// on a row after the anchored prompt.
 func (f *Control) completionQuery(r echoRow) bool {
-	if !r.ready {
+	if !f.tabbed || !r.ready {
 		return false
 	}
 	text := strings.TrimRight(r.text, " ")
@@ -140,15 +215,16 @@ func (f *Control) answerQuery(ctx context.Context, row echoRow, data []byte, sen
 	if !strings.HasSuffix(strings.TrimRight(row.text, " "), "--More--") {
 		n = 1
 	}
+	current, _ := f.echo.read()
 	if err := send(data[:n]); err != nil {
 		return err
 	}
-	current, _ := f.echo.read()
 	prior := f.prompt
 	if !f.anchored {
 		prior = f.priorPrompt
 	}
 	f.resetLine()
+	f.tabbed = true // Any next page still belongs to the authorized completion.
 	f.lastCR = false
 	f.canInteract = false
 	f.priorPrompt, f.promptAfter, f.needPrompt = prior, current.revision, true
@@ -169,6 +245,17 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 	}
 	if len(data) == 0 {
 		return nil
+	}
+	// Consume a split CRLF pair before a foreground app or completion
+	// prompt can treat the LF as a separate key.
+	if f.lastCR {
+		f.lastCR = false
+		if data[0] == '\n' {
+			data = data[1:]
+			if len(data) == 0 {
+				return nil
+			}
+		}
 	}
 	if row, _ := f.echo.read(); f.completionQuery(row) && data[0] != 3 {
 		return f.answerQuery(ctx, row, data, send, notice)
@@ -220,14 +307,7 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 		}
 		row, _ := f.echo.read()
 		f.prompt = f.relocatePrompt(row)
-		beforeTab := echoRow{}
-		if len(pending) == 1 && pending[0] == '\t' {
-			if cmd, ok := row.commandAfter(f.prompt); ok && strings.TrimSpace(cmd) != "" &&
-				(row.revision > f.lastWrite || f.tabBell(row)) && (f.edited || cmd == string(f.line)) {
-				beforeTab = row
-			}
-		}
-		f.beforeTab = beforeTab
+		f.beforeTab = echoRow{}
 		f.lastWrite = row.revision
 		err := send(pending)
 		pending = pending[:0]
@@ -266,16 +346,7 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 					message = unknownInput
 				}
 			case f.anchored:
-				row, ok := f.echo.wait(ctx, func(r echoRow) bool {
-					cmd, valid := r.commandAfter(f.relocatePrompt(r))
-					if !valid || (r.revision <= f.lastWrite && !f.tabBell(r)) {
-						return false
-					}
-					if f.edited {
-						return strings.TrimSpace(cmd) != ""
-					}
-					return cmd == string(f.line)
-				})
+				row, ok := f.waitForCommand(ctx, false)
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -318,22 +389,15 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if f.anchored || f.needPrompt || message == "" {
-				current, _ := f.echo.read()
-				if f.anchored {
-					f.priorPrompt = f.prompt
-				} else if f.promptReady(current) {
-					f.priorPrompt = current
+			if message != "" {
+				if err := f.reject(ctx, message, send, notice); err != nil {
+					return err
 				}
-				f.promptAfter = current.revision
-				f.needPrompt = true
+				continue
 			}
+			current, _ := f.echo.read()
+			f.expectPrompt(current)
 			f.canInteract = approved && action == nil
-			cancelByte := f.cancelCommandByte()
-			if message == unknownInput || (f.anchored && f.edited) {
-				// Ctrl+U may clear only the text before a moved cursor.
-				cancelByte = 3
-			}
 			f.resetLine()
 			if action != nil {
 				if err := send([]byte{3}); err != nil {
@@ -342,17 +406,8 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 				// Do not replay the rest of a frame across the local action.
 				return action(ctx)
 			}
-			if message == "" {
-				if err := send([]byte{b}); err != nil {
-					return err
-				}
-			} else {
-				if err := send([]byte{cancelByte}); err != nil {
-					return err
-				}
-				if err := notice([]byte(message)); err != nil {
-					return err
-				}
+			if err := send([]byte{b}); err != nil {
+				return err
 			}
 		case 3: // Ctrl+C resets local reconstruction and interrupts the foreground.
 			pending = pending[:0]
@@ -376,21 +431,47 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 					f.unknown = true
 				}
 			case '\t':
-				if !f.paste && !f.unknown {
-					if err := flush(); err != nil {
-						return err
-					}
-					if f.unknown {
-						continue
-					}
-					pending = append(pending, b)
-					if err := flush(); err != nil {
-						return err
-					}
-					f.edited, f.tabbed, f.tabWaits = true, true, 0
-				} else {
+				if f.paste || f.unknown {
 					f.unknown = true
+					continue
 				}
+				if err := flush(); err != nil {
+					return err
+				}
+				if !f.anchored || f.unknown {
+					continue
+				}
+				row, ok := f.waitForCommand(ctx, true)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if !ok {
+					return notice([]byte(tabEchoWait))
+				}
+				f.prompt = f.relocatePrompt(row)
+				raw, _ := row.commandAfter(f.prompt)
+				cmd := strings.TrimSpace(raw)
+				if cmd == "" {
+					continue
+				}
+				// Readline completion can display file names or invoke shell
+				// completion code before the command is submitted.
+				allow, err := f.auditor(ctx, cmd)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				if err != nil || !allow {
+					return f.reject(ctx, commandDenied, send, notice)
+				}
+				latest, _ := f.echo.read()
+				if text, ok := latest.commandAfter(f.prompt); !ok || text != raw {
+					return notice([]byte(tabEchoWait))
+				}
+				f.beforeTab, f.lastWrite = latest, latest.revision
+				if err := send([]byte{b}); err != nil {
+					return err
+				}
+				f.edited, f.tabbed, f.tabWaits = true, true, 0
 			case '\b', 127:
 				if f.paste {
 					f.unknown = true

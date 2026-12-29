@@ -87,7 +87,7 @@ func (a *sessionAttachment) ForwardInput(ctx context.Context, dst attach.Termina
 		}
 		return err
 	}
-	notice := func(data []byte) error { return a.publish(ctx, data, data) }
+	notice := func(data []byte) error { return a.publish(ctx, data, data, false) }
 	a.transfer.SetCancelWriter(write)
 	for ctx.Err() == nil {
 		frame, err := a.transport.OnReceive(ctx)
@@ -130,15 +130,13 @@ func (a *sessionAttachment) SendOutput(ctx context.Context, raw []byte) error {
 	if err != nil {
 		return err
 	}
-	a.observe(text)
-	return a.publish(ctx, wire, text)
+	return a.publish(ctx, wire, text, true)
 }
 
 func (a *sessionAttachment) FinishOutput(ctx context.Context) error {
 	// A partial handshake prefix already went to the client as raw bytes.
 	text := a.flush()
-	a.observe(text)
-	return a.publish(ctx, nil, text)
+	return a.publish(ctx, nil, text, true)
 }
 
 // OnExit forwards the child's exit status to transports that want it.
@@ -154,10 +152,14 @@ func (a *sessionAttachment) OnDetach(err error) {
 	}
 }
 
-func (a *sessionAttachment) publish(ctx context.Context, raw, text []byte) error {
+func (a *sessionAttachment) publish(ctx context.Context, raw, text []byte, fromPTY bool) error {
 	// Keep notices and terminal output in the same order for both sinks.
 	a.outputMu.Lock()
 	defer a.outputMu.Unlock()
+	if fromPTY {
+		// A notice that waits for PTY echo must follow the output it observed.
+		a.observe(text)
+	}
 	if a.record != nil && len(text) != 0 {
 		if err := a.record(text); err != nil {
 			return fmt.Errorf("%w: %w", ErrRecording, err)
