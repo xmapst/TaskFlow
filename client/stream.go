@@ -126,7 +126,7 @@ func (c *Client) DialStream(ctx context.Context, opts ...StreamOption) (*Stream,
 }
 
 func (c *Client) dialStream(ctx context.Context) (*websocket.Conn, error) {
-	ws, err := c.dialWS(ctx, "/api/v1/ws", nil)
+	ws, err := c.dialWS(ctx, "/api/v1/ws", nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}

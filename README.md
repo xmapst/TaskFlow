@@ -333,7 +333,7 @@ res, err := c.ListTasks(ctx, client.ListTasksOptions{})
 | 工作区 | `ListWorkspace`、`DownloadWorkspaceFile`、`DeleteWorkspace`；上传为 `UploadFile`、`CreateUpload`、`ResumeUpload`（tusd 断点续传） |
 | 服务 | `System`、`Version`、`Healthz`、`Heartbeat` |
 | 回调 | `Callback`（`/api/v1/callback`）、`ApprovalCallback`（`/api/v1/approval/callback`，上报审批结果） |
-| 终端 | `OpenShell`，以及 `ListSessions`、`DisconnectSession`、`ListReplays`、`OpenReplay`、`WatchSession` |
+| 终端 | `OpenShell`、`DialShell`，以及 `ListSessions`、`DisconnectSession`、`ListReplays`、`OpenReplay`、`WatchSession` |
 | 任意 RPC | `Call(ctx, method, params, &out)` |
 
 `Client` 的任务、步骤、工作区（上传除外）和服务方法是 JSON-RPC 调用，每次各建一条 WebSocket，调用结束即关闭；上传、回调和终端管理走 HTTP。需要在同一连接上连续调用时，用 `DialStream` 得到 `Stream`。`Stream` 有同名的任务、步骤、工作区和服务方法（`Heartbeat` 对应 `Stream.Ping`），另有：
@@ -365,11 +365,13 @@ for update, err := range feed.All(ctx) {
 }
 ```
 
+需要在 Go 客户端转发 WebShell 消息或协商子协议时，使用 `DialShell(ctx, size, opts)`。返回的 `*websocket.Conn` 可以直接读写文本和二进制消息，第一条消息是服务端的 ZMODEM 能力声明。协商会话命令策略时，在 `ShellDialOptions.Subprotocols` 中提供 `taskflow.terminal.command-policy.v1`，并通过 `ShellDialOptions.Header` 发送 `X-TaskFlow-Terminal-Policy`。该请求头的值是策略 JSON 的无填充 Base64URL 编码，例如编码 `{"deny":["^pwd$"]}`。发送终端输入前，用 `conn.Subprotocol()` 确认服务端选中了该子协议。
+
 ## WebShell 工作台
 
-终端使用独立的 WebSocket `GET /api/v1/terminal?cols=&rows=`，不经过 `/api/v1/ws`。二进制帧是 PTY 数据，首字节 `0x00` 表示 ZMODEM 流量；文本帧是 JSON 控制消息：客户端发送 `{"cols":…,"rows":…}` 调整尺寸、`{"zmodem":true}` 声明 ZMODEM 能力，服务端回复 `{"zmodemCancelDone":…}` 确认取消传输。
+终端使用独立的 WebSocket `GET /api/v1/terminal?cols=&rows=`，不经过 `/api/v1/ws`。二进制帧是 PTY 数据，首字节 `0x00` 表示 ZMODEM 流量；文本帧是 JSON 控制消息：客户端发送 `{"cols":…,"rows":…}` 调整尺寸，服务端回复 `{"zmodemCancelDone":…}` 确认取消传输。
 
-连接建立后，服务端先发送一条 `{"banner":"本次会话正在录像，输入的命令会逐条记入审计"}`（未启用录像时为「本次会话未录像，输入的命令仍会逐条记入审计」），前端只在本地终端以暗色显示，不写入 PTY 和录像。
+连接建立后，服务端先发送 `{"zmodem":true}` 声明 ZMODEM 能力，随后发送 `{"banner":"本次会话正在录像，输入的命令会逐条记入审计"}`（未启用录像时为「本次会话未录像，输入的命令仍会逐条记入审计」），前端只在本地终端以暗色显示，不写入 PTY 和录像。
 
 会话管理与录像使用 HTTP 接口：
 

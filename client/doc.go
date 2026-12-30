@@ -14,9 +14,10 @@
 //     [Client.Heartbeat].
 //   - callbacks: [Client.Callback] sends a typed envelope to
 //     /api/v1/callback;
-//   - terminals: [Client.OpenShell] opens an interactive session, and
-//     [Client.ListSessions], [Client.DisconnectSession], [Client.ListReplays],
-//     [Client.OpenReplay] and [Client.WatchSession] administer them.
+//   - terminals: [Client.OpenShell] opens an interactive session,
+//     [Client.DialShell] negotiates subprotocols and exposes WebSocket messages.
+//     Use [Client.ListSessions], [Client.DisconnectSession], [Client.ListReplays],
+//     [Client.OpenReplay] and [Client.WatchSession] to administer sessions.
 //
 // For a server with shared-token authentication, pass [WithBearerToken] to
 // [New]. Leave the option out or supply an empty token for unauthenticated use.

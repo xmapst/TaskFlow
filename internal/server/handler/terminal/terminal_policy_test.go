@@ -13,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/xmapst/taskflow/client"
 	"github.com/xmapst/taskflow/pkg/xterm/parser"
 )
 
@@ -67,14 +68,20 @@ func TestWebShellFiltersCommandsBeforeExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(http.HandlerFunc(h.OpenTerminal))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /node/api/v1/terminal", h.OpenTerminal)
+	server := httptest.NewTLSServer(mux)
 	defer server.Close()
+	c, err := client.New(server.URL+"/node", client.WithHTTPClient(server.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
 	header := http.Header{}
 	header.Set(commandPolicyHeader, base64.RawURLEncoding.EncodeToString([]byte(`{
 		"allow":["^echo (allowed|denied|远程)$","^ls$"],"deny":["^echo denied$","^ls$"]
 	}`)))
-	ws, _, err := websocket.Dial(ctx, server.URL+"?cols=100&rows=24", &websocket.DialOptions{
-		HTTPHeader:   header,
+	ws, err := c.DialShell(ctx, client.ShellSize{Cols: 100, Rows: 24}, client.ShellDialOptions{
+		Header:       header,
 		Subprotocols: []string{commandPolicySubprotocol},
 	})
 	if err != nil {
@@ -83,6 +90,15 @@ func TestWebShellFiltersCommandsBeforeExecution(t *testing.T) {
 	defer ws.CloseNow()
 	if ws.Subprotocol() != commandPolicySubprotocol {
 		t.Fatalf("node selected subprotocol %q", ws.Subprotocol())
+	}
+	for _, want := range []string{`{"zmodem":true}`, string(bannerFrame(false))} {
+		kind, data, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind != websocket.MessageText || string(data) != want {
+			t.Fatalf("got %v message %q, want text message %q", kind, data, want)
+		}
 	}
 	var output strings.Builder
 	var screen parser.Screen
