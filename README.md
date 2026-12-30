@@ -367,6 +367,8 @@ for update, err := range feed.All(ctx) {
 
 需要在 Go 客户端转发 WebShell 消息或协商子协议时，使用 `DialShell(ctx, size, opts)`。返回的 `*websocket.Conn` 可以直接读写文本和二进制消息，第一条消息是服务端的 ZMODEM 能力声明。协商会话命令策略时，在 `ShellDialOptions.Subprotocols` 中提供 `taskflow.terminal.command-policy.v1`，并通过 `ShellDialOptions.Header` 发送 `X-TaskFlow-Terminal-Policy`。该请求头的值是策略 JSON 的无填充 Base64URL 编码，例如编码 `{"deny":["^pwd$"]}`。发送终端输入前，用 `conn.Subprotocol()` 确认服务端选中了该子协议。
 
+代理也可以提供 `taskflow.terminal.audit-policy.v1`，并用 `X-TaskFlow-Terminal-Audit-Challenge` 发送一个 32 字节随机值的无填充 Base64URL 编码。TaskFlow 会向当前 `audit_url` 发送 `session_policy_check`，其中 `event_id` 是该编码值。回调返回 HTTP 200 和 `{"allow":true}` 时才选中审计子协议，该会话的命令由外部审计实时判定。否则，TaskFlow 会选择同时提供的会话命令策略，或按普通终端会话建立连接。代理应核对选中的子协议，并确认自己的回调服务收到了相同的挑战值。
+
 ## WebShell 工作台
 
 终端使用独立的 WebSocket `GET /api/v1/terminal?cols=&rows=`，不经过 `/api/v1/ws`。二进制帧是 PTY 数据，首字节 `0x00` 表示 ZMODEM 流量；文本帧是 JSON 控制消息：客户端发送 `{"cols":…,"rows":…}` 调整尺寸，服务端回复 `{"zmodemCancelDone":…}` 确认取消传输。

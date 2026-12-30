@@ -9,7 +9,7 @@ import (
 	"sync"
 
 	"github.com/xmapst/taskflow/pkg/xterm/attach"
-	"github.com/xmapst/taskflow/pkg/xterm/internal/command"
+	"github.com/xmapst/taskflow/pkg/xterm/command"
 	"github.com/xmapst/taskflow/pkg/xterm/record"
 	"github.com/xmapst/taskflow/pkg/xterm/zmodem"
 )

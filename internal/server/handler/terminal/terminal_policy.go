@@ -10,9 +10,12 @@ import (
 )
 
 const (
-	commandPolicyHeader      = "X-TaskFlow-Terminal-Policy"
-	commandPolicySubprotocol = "taskflow.terminal.command-policy.v1"
-	maxCommandPolicyHeader   = 4096
+	commandPolicyHeader       = "X-TaskFlow-Terminal-Policy"
+	commandPolicySubprotocol  = "taskflow.terminal.command-policy.v1"
+	maxCommandPolicyHeader    = 4096
+	auditPolicySubprotocol    = "taskflow.terminal.audit-policy.v1"
+	auditPolicyChallenge      = "X-TaskFlow-Terminal-Audit-Challenge"
+	auditPolicyChallengeBytes = 32
 )
 
 type commandPolicy struct {
@@ -20,15 +23,31 @@ type commandPolicy struct {
 	deny  []*regexp.Regexp
 }
 
-func readCommandPolicy(r *http.Request) (*commandPolicy, error) {
-	offered := false
+func offersSubprotocol(r *http.Request, protocol string) bool {
 	for _, value := range r.Header.Values("Sec-WebSocket-Protocol") {
 		for token := range strings.SplitSeq(value, ",") {
-			if strings.TrimSpace(token) == commandPolicySubprotocol {
-				offered = true
+			if strings.TrimSpace(token) == protocol {
+				return true
 			}
 		}
 	}
+	return false
+}
+
+func readAuditPolicyChallenge(r *http.Request) string {
+	values := r.Header.Values(auditPolicyChallenge)
+	if len(values) != 1 || len(values[0]) != base64.RawURLEncoding.EncodedLen(auditPolicyChallengeBytes) ||
+		!offersSubprotocol(r, auditPolicySubprotocol) {
+		return ""
+	}
+	if nonce, err := base64.RawURLEncoding.Strict().DecodeString(values[0]); err != nil || len(nonce) != auditPolicyChallengeBytes {
+		return ""
+	}
+	return values[0]
+}
+
+func readCommandPolicy(r *http.Request) (*commandPolicy, error) {
+	offered := offersSubprotocol(r, commandPolicySubprotocol)
 	values := r.Header.Values(commandPolicyHeader)
 	if !offered && len(values) == 0 {
 		return nil, nil

@@ -42,8 +42,13 @@ func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
 		InsecureSkipVerify: true,
 		Subprotocols:       []string{httpx.BrowserSessionProtocol},
 	}
-	if policy != nil {
-		options.Subprotocols = append([]string{commandPolicySubprotocol}, options.Subprotocols...)
+	auditor := h.auditor
+	switch {
+	case auditor.confirmsSessionPolicy(r):
+		options.Subprotocols = []string{auditPolicySubprotocol, httpx.BrowserSessionProtocol}
+		policy = nil
+	case policy != nil:
+		options.Subprotocols = []string{commandPolicySubprotocol, httpx.BrowserSessionProtocol}
 	}
 	ws, err := websocket.Accept(w, r, options)
 	if err != nil {
@@ -51,7 +56,7 @@ func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ws.CloseNow()
 	ws.SetReadLimit(terminalWSReadLimit)
-	s := &session{ws: ws, auditor: h.auditor, policy: policy}
+	s := &session{ws: ws, auditor: auditor, policy: policy}
 	s.ctx, s.cancel = context.WithTimeout(r.Context(), time.Hour)
 	defer s.cancel()
 

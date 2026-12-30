@@ -103,6 +103,25 @@ func (a *auditClient) decide(ctx context.Context, event auditRequest) (bool, err
 	return *decision.Allow, nil
 }
 
+func (a *auditClient) confirmsSessionPolicy(r *http.Request) bool {
+	if a == nil || r.Header.Get("Sec-WebSocket-Key") == "" {
+		return false
+	}
+	challenge := readAuditPolicyChallenge(r)
+	if challenge == "" {
+		return false
+	}
+	const maxPolicyCheckTime = 2 * time.Second
+	ctx, cancel := context.WithTimeout(r.Context(), maxPolicyCheckTime)
+	defer cancel()
+	allow, err := a.decide(ctx, auditRequest{
+		EventType:  "session_policy_check",
+		EventID:    challenge,
+		OccurredAt: time.Now().UTC(),
+	})
+	return err == nil && allow
+}
+
 func (s *session) checkAudit(ctx context.Context, event auditRequest) (bool, error) {
 	if s.auditor == nil {
 		return true, nil
