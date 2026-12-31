@@ -37,8 +37,6 @@ TaskFlow 是一个跨平台任务编排与执行服务，通过 API 定义和运
 选项：
       --addr          服务监听地址（默认 tcp://127.0.0.1:2376）
       --token         共享 API Token（默认空，不启用认证）
-      --audit_url     WebShell 外部审计判定地址（默认空，外部审计放行）
-      --audit_timeout 单次审计请求超时（默认 1s）
       --exec_timeout  默认执行超时（默认 24h）
       --log_level     日志级别：debug、info、warn 或 error（默认 debug）
       --log_output    日志输出：file 或 stdout（默认 file）
@@ -367,8 +365,6 @@ for update, err := range feed.All(ctx) {
 
 需要在 Go 客户端转发 WebShell 消息或协商子协议时，使用 `DialShell(ctx, size, opts)`。返回的 `*websocket.Conn` 可以直接读写文本和二进制消息，第一条消息是服务端的 ZMODEM 能力声明。协商会话命令策略时，在 `ShellDialOptions.Subprotocols` 中提供 `taskflow.terminal.command-policy.v1`，并通过 `ShellDialOptions.Header` 发送 `X-TaskFlow-Terminal-Policy`。该请求头的值是策略 JSON 的无填充 Base64URL 编码，例如编码 `{"deny":["^pwd$"]}`。发送终端输入前，用 `conn.Subprotocol()` 确认服务端选中了该子协议。
 
-代理也可以提供 `taskflow.terminal.audit-policy.v1`，并用 `X-TaskFlow-Terminal-Audit-Challenge` 发送一个 32 字节随机值的无填充 Base64URL 编码。TaskFlow 会向当前 `audit_url` 发送 `session_policy_check`，其中 `event_id` 是该编码值。回调返回 HTTP 200 和 `{"allow":true}` 时才选中审计子协议，该会话的命令由外部审计实时判定。否则，TaskFlow 会选择同时提供的会话命令策略，或按普通终端会话建立连接。代理应核对选中的子协议，并确认自己的回调服务收到了相同的挑战值。
-
 ## WebShell 工作台
 
 终端使用独立的 WebSocket `GET /api/v1/terminal?cols=&rows=`，不经过 `/api/v1/ws`。二进制帧是 PTY 数据，首字节 `0x00` 表示 ZMODEM 流量；文本帧是 JSON 控制消息：客户端发送 `{"cols":…,"rows":…}` 调整尺寸，服务端回复 `{"zmodemCancelDone":…}` 确认取消传输。
@@ -393,45 +389,47 @@ WebShell 使用单个工作区，最多支持 4 个独立终端分屏。点击�
 
 ### WebShell 实时审计
 
-通过启动参数指定外部平台的判定地址。省略 `--audit_url` 或设为空时，外部审计默认放行，服务仍记录本地日志。配置地址时，服务启动会校验 HTTP(S) 地址和正数超时。
+可信代理可在 `DialShell` 的 `ShellDialOptions.Subprotocols` 中提供 `taskflow.terminal.inline-audit.v1`，并通过 `conn.Subprotocol()` 确认协商结果。连接使用节点的 API 认证配置。同时提供有效的会话命令策略时，节点优先选择 `taskflow.terminal.command-policy.v1`。
 
-```shell
-taskflow --audit_url=https://audit.example.com/decision --audit_timeout=1s
-```
-
-TaskFlow 在提交经回显校验的命令前、按 Tab 补全已输入的命令前，以及转发每个 ZMODEM 文件提议前，向同一地址发送一次 HTTP POST，使用 `Content-Type: application/json`。例如执行 `sz report.txt` 时，先判定命令，随后判定文件提议。
+协商成功后，TaskFlow 在提交经回显校验的命令前、按 Tab 补全已输入的命令前，以及转发每个 ZMODEM 文件提议前，在当前 WebSocket 上发送一条审计文本消息。执行 `sz report.txt` 时，代理会先收到命令事件，再收到文件提议事件。
 
 ```json
 {
-  "event_id": "0194a100-1234-7000-8000-000000000001",
-  "session_id": "0194a100-1234-7000-8000-000000000002",
-  "remote_addr": "192.0.2.1:51234",
-  "occurred_at": "2026-01-01T00:00:00Z",
-  "event_type": "command",
-  "command": "sz report.txt"
+  "audit": {
+    "event_id": "0194a100-1234-7000-8000-000000000001",
+    "session_id": "0194a100-1234-7000-8000-000000000002",
+    "remote_addr": "192.0.2.1:51234",
+    "occurred_at": "2026-01-01T00:00:00Z",
+    "event_type": "command",
+    "command": "sz report.txt"
+  }
 }
 ```
 
 ```json
 {
-  "event_id": "0194a100-1234-7000-8000-000000000003",
-  "session_id": "0194a100-1234-7000-8000-000000000002",
-  "remote_addr": "192.0.2.1:51234",
-  "occurred_at": "2026-01-01T00:00:01Z",
-  "event_type": "file_offered",
-  "file": {
-    "transfer_id": 1,
-    "direction": "download",
-    "filename": "report.txt",
-    "declared_size_bytes": 128
+  "audit": {
+    "event_id": "0194a100-1234-7000-8000-000000000003",
+    "session_id": "0194a100-1234-7000-8000-000000000002",
+    "remote_addr": "192.0.2.1:51234",
+    "occurred_at": "2026-01-01T00:00:01Z",
+    "event_type": "file_offered",
+    "file": {
+      "transfer_id": 1,
+      "direction": "download",
+      "filename": "report.txt",
+      "declared_size_bytes": 128
+    }
   }
 }
 ```
 
 每次判定有独立的 `event_id`。启用录像时还会携带 `replay_id`。`remote_addr` 来自连接的 `r.RemoteAddr`，经过代理时可能是代理地址。文件方向 `upload` 表示浏览器向终端上传，`download` 表示终端向浏览器下载。后续传输结果只记录在本地日志中。
 
-平台返回 HTTP 200 和 JSON 对象 `{"allow":true}` 时放行，返回 `{"allow":false}` 时拒绝。请求超时、连接失败、非 200 响应、响应超过 8 KiB 或 JSON 无效（包括缺少布尔字段 `allow`）均按拒绝处理。TaskFlow 禁止重定向。如果会话还设置了命令策略，补全和提交都必须通过该策略。Tab 判定使用当前已输入的内容，回车时会重新判定补全后的命令。空提示符上的 Tab 不触发补全。命令被拒绝时，终端保留已显示的输入，显示 `Command blocked by policy.` 并返回提示符。
+代理在同一连接上发送文本消息 `{"audit_decision":{"event_id":"对应事件的 ID","allow":true}}`。返回 `false`、连接断开或 5 秒内未收到有效判定时，TaskFlow 拒绝当前操作。代理负责判定并记录事件，将终端和文件传输消息转发给浏览器。
 
-上传和下载均在转发 `ZFILE` 文件头和元数据之前调用 `FileOffered` 审计回调。回调拒绝或报错时，该文件的提议不会到达接收方，当前终端会话会结束。未配置外部审计地址时，内置回调允许通过校验的文件提议。文件名和大小由发送方声明，不能代替文件系统权限检查。
+Tab 判定使用当前已输入的内容，回车时会重新判定补全后的命令。空提示符上的 Tab 不触发补全。命令被拒绝时，终端保留已显示的输入，显示 `Command blocked by policy.` 并返回提示符。
+
+上传和下载均在转发 `ZFILE` 文件头和元数据之前调用 `FileOffered` 审计回调。回调拒绝或报错时，该文件的提议不会到达接收方，当前终端会话会结束。普通会话允许通过校验的文件提议。文件名和大小由发送方声明，不能代替文件系统权限检查。
 
 服务在 `info` 级别输出 `WebShell ZMODEM file audit` 结构化日志，记录会话、方向、协议声明的文件名和大小，以及逐文件结果。`acknowledged` 表示观察到接收方在发送方 `ZEOF` 后回复确认，不表示已核验磁盘路径或文件落盘，也不代表文件授权。审计不记录文件内容。

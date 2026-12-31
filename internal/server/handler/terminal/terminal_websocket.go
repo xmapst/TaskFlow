@@ -42,13 +42,11 @@ func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
 		InsecureSkipVerify: true,
 		Subprotocols:       []string{httpx.BrowserSessionProtocol},
 	}
-	auditor := h.auditor
 	switch {
-	case auditor.confirmsSessionPolicy(r):
-		options.Subprotocols = []string{auditPolicySubprotocol, httpx.BrowserSessionProtocol}
-		policy = nil
 	case policy != nil:
 		options.Subprotocols = []string{commandPolicySubprotocol, httpx.BrowserSessionProtocol}
+	case offersSubprotocol(r, inlineAuditSubprotocol):
+		options.Subprotocols = []string{inlineAuditSubprotocol}
 	}
 	ws, err := websocket.Accept(w, r, options)
 	if err != nil {
@@ -56,9 +54,13 @@ func (h *Handler) OpenTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ws.CloseNow()
 	ws.SetReadLimit(terminalWSReadLimit)
-	s := &session{ws: ws, auditor: auditor, policy: policy}
+	s := &session{ws: ws, policy: policy}
 	s.ctx, s.cancel = context.WithTimeout(r.Context(), time.Hour)
 	defer s.cancel()
+	if ws.Subprotocol() == inlineAuditSubprotocol {
+		s.inline = newInlineAudit(ws)
+		go s.inline.read(s.ctx)
+	}
 
 	h.addSession(s, r.RemoteAddr)
 	defer h.removeSession(s.id)
@@ -147,7 +149,7 @@ type session struct {
 	live     liveCast
 	id       string
 	info     iproto.WebShellSession
-	auditor  *auditClient
+	inline   *inlineAudit
 	policy   *commandPolicy
 	replayID string
 	ctx      context.Context
@@ -175,6 +177,9 @@ func (s *session) keepAlive() {
 }
 
 func (s *session) OnReceive(ctx context.Context) (xterm.Input, error) {
+	if s.inline != nil {
+		return s.inline.receive(ctx)
+	}
 	for {
 		kind, data, err := s.ws.Read(ctx)
 		if err != nil {
@@ -182,17 +187,24 @@ func (s *session) OnReceive(ctx context.Context) (xterm.Input, error) {
 				slog.Int("read_limit_bytes", terminalWSReadLimit), slog.Any("error", err))
 			return xterm.Input{}, err
 		}
-		if kind == websocket.MessageBinary {
-			if len(data) > 0 && data[0] == 0 {
-				return xterm.Input{Data: data[1:], Transfer: true}, nil
-			}
-			return xterm.Input{Data: data}, nil
-		}
-		var size struct{ Cols, Rows int16 }
-		if json.Unmarshal(data, &size) == nil && size.Cols >= 1 && size.Rows >= 1 && size.Cols <= maxTerminalDim && size.Rows <= maxTerminalDim {
-			return xterm.Input{Cols: size.Cols, Rows: size.Rows}, nil
+		if input, ok := terminalInput(kind, data); ok {
+			return input, nil
 		}
 	}
+}
+
+func terminalInput(kind websocket.MessageType, data []byte) (xterm.Input, bool) {
+	if kind == websocket.MessageBinary {
+		if len(data) > 0 && data[0] == 0 {
+			return xterm.Input{Data: data[1:], Transfer: true}, true
+		}
+		return xterm.Input{Data: data}, true
+	}
+	var size struct{ Cols, Rows int16 }
+	if json.Unmarshal(data, &size) == nil && size.Cols >= 1 && size.Rows >= 1 && size.Cols <= maxTerminalDim && size.Rows <= maxTerminalDim {
+		return xterm.Input{Cols: size.Cols, Rows: size.Rows}, true
+	}
+	return xterm.Input{}, false
 }
 
 func (s *session) OnSend(ctx context.Context, data []byte) error {

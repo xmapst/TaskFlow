@@ -3,7 +3,6 @@ package terminal
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -54,20 +53,7 @@ func TestWebShellFiltersCommandsBeforeExecution(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var request auditRequest
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Error(err)
-			http.Error(w, "invalid audit request", http.StatusBadRequest)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]bool{"allow": request.Command != "echo 远程"})
-	}))
-	defer platform.Close()
-	h, err := NewHandler("", platform.URL, time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := &Handler{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /node/api/v1/terminal", h.OpenTerminal)
 	server := httptest.NewTLSServer(mux)
@@ -78,11 +64,11 @@ func TestWebShellFiltersCommandsBeforeExecution(t *testing.T) {
 	}
 	header := http.Header{}
 	header.Set(commandPolicyHeader, base64.RawURLEncoding.EncodeToString([]byte(`{
-		"allow":["^echo (allowed|denied|远程)$","^ls$"],"deny":["^echo denied$","^ls$"]
+		"allow":["^echo (allowed|denied|远程)$","^ls$"],"deny":["^echo (denied|远程)$","^ls$"]
 	}`)))
 	ws, err := c.DialShell(ctx, client.ShellSize{Cols: 100, Rows: 24}, client.ShellDialOptions{
 		Header:       header,
-		Subprotocols: []string{commandPolicySubprotocol},
+		Subprotocols: []string{inlineAuditSubprotocol, commandPolicySubprotocol},
 	})
 	if err != nil {
 		t.Fatal(err)

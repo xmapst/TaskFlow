@@ -49,17 +49,13 @@ func (p *Server) newHandler() (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	terminals, err := terminal.NewHandler(config.App.ReplayDir(), config.App.AuditURL, config.App.AuditTimeout)
-	if err != nil {
-		return nil, err
-	}
 	r := &routes{
 		mux:        http.NewServeMux(),
 		events:     &event.Handler{},
 		systems:    &system.Handler{},
 		tasks:      execution.NewHandler(storage.Default()),
 		workspaces: &workspace.Handler{WorkspaceDir: config.App.WorkspaceDir()},
-		terminals:  terminals,
+		terminals:  &terminal.Handler{ReplayDir: config.App.ReplayDir()},
 	}
 	mounts := []func(*routes) error{
 		p.mountFiles,

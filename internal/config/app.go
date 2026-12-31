@@ -21,8 +21,6 @@ type AppConfig struct {
 	AllowIPs       []string
 	TrustedProxies []string
 	Token          string
-	AuditURL       string
-	AuditTimeout   time.Duration
 	ExecTimeout    time.Duration
 	PoolSize       int
 }
@@ -33,13 +31,12 @@ var App = defaultAppConfig()
 
 func defaultAppConfig() AppConfig {
 	return AppConfig{
-		RootDir:      utility.DefaultDir(api.ServiceName),
-		LogOutput:    "file",
-		LogLevel:     "debug",
-		Addr:         "tcp://127.0.0.1:2376",
-		AuditTimeout: time.Second,
-		ExecTimeout:  24 * time.Hour,
-		PoolSize:     runtime.NumCPU() * 2,
+		RootDir:     utility.DefaultDir(api.ServiceName),
+		LogOutput:   "file",
+		LogLevel:    "debug",
+		Addr:        "tcp://127.0.0.1:2376",
+		ExecTimeout: 24 * time.Hour,
+		PoolSize:    runtime.NumCPU() * 2,
 	}
 }
 
@@ -51,8 +48,6 @@ func (c *AppConfig) BindFlags(persistent, local *pflag.FlagSet) {
 	persistent.StringVar(&c.SelfURL, "self_url", c.SelfURL, "self-update URL")
 	local.StringVar(&c.Addr, "addr", c.Addr, "listening address")
 	local.StringVar(&c.Token, "token", c.Token, "shared API bearer token (empty disables authentication)")
-	local.StringVar(&c.AuditURL, "audit_url", c.AuditURL, "WebShell command and ZMODEM file decision URL (HTTP POST, empty disables remote checks)")
-	local.DurationVar(&c.AuditTimeout, "audit_timeout", c.AuditTimeout, "timeout for each WebShell audit decision")
 	local.StringSliceVar(&c.AllowIPs, "allow_ips", c.AllowIPs, "client IP allowlist: comma-separated IPs or CIDRs (e.g. 10.0.0.1,192.168.0.0/16); empty allows all. Unix socket and named pipe clients are not filtered.")
 	local.StringSliceVar(&c.TrustedProxies, "trusted_proxies", c.TrustedProxies, "trusted reverse proxy / load balancer IPs or CIDRs for PROXY protocol, forwarded client addresses, and X-Forwarded-Proto")
 	local.DurationVar(&c.ExecTimeout, "exec_timeout", c.ExecTimeout, "maximum task execution time")
