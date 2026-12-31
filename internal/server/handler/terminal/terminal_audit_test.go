@@ -27,8 +27,8 @@ func TestAuditWithoutInlineDecisions(t *testing.T) {
 }
 
 func TestWebShellInlineAuditDecisions(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("uses the Linux WebShell prompt and line endings")
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("uses the Linux and Windows WebShell prompts")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
@@ -40,7 +40,7 @@ func TestWebShellInlineAuditDecisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws, err := c.DialShell(ctx, client.ShellSize{}, client.ShellDialOptions{
+	ws, err := c.DialShell(ctx, client.ShellSize{Cols: 160, Rows: 24}, client.ShellDialOptions{
 		Subprotocols: []string{inlineAuditSubprotocol},
 	})
 	if err != nil {
@@ -65,9 +65,9 @@ func TestWebShellInlineAuditDecisions(t *testing.T) {
 		}
 		return output.String()
 	}
-	decideCommand := func(command string, allow bool) {
+	decideCommand := func(keys, action, command string, allow bool) {
 		t.Helper()
-		if err := ws.Write(ctx, websocket.MessageBinary, []byte(command+"\r")); err != nil {
+		if err := ws.Write(ctx, websocket.MessageBinary, []byte(keys)); err != nil {
 			t.Fatal(err)
 		}
 		for {
@@ -86,7 +86,7 @@ func TestWebShellInlineAuditDecisions(t *testing.T) {
 			}
 			event := message.Audit
 			if event.EventID == "" || event.SessionID == "" || event.RemoteAddr == "" || event.OccurredAt.IsZero() ||
-				event.EventType != "command" || event.Command != command || event.File != nil {
+				event.EventType != "command" || event.Action != action || event.Command != command || event.File != nil {
 				t.Fatalf("unexpected audit event: %+v", event)
 			}
 			decision, err := json.Marshal(map[string]any{
@@ -101,11 +101,26 @@ func TestWebShellInlineAuditDecisions(t *testing.T) {
 			return
 		}
 	}
-	readUntil("$ ")
-	decideCommand("echo denied", false)
+	prompt, allowedOutput := "$ ", "\nallowed\n"
+	if runtime.GOOS == "windows" {
+		// ConPTY can use cursor positioning instead of a trailing newline.
+		prompt, allowedOutput = ">", "allowed"
+	}
+	readUntil(prompt)
+	decideCommand("ls\t", "complete", "ls", false)
+	if runtime.GOOS == "windows" {
+		if out := readUntil("\a"); strings.ContainsAny(out, "\r\n") || strings.Contains(out, "Command blocked") {
+			t.Fatalf("denied Tab cleared the command: %q", out)
+		}
+		// Only Enter was typed. The original line must still be audited.
+		decideCommand("\r", "submit", "ls", false)
+	} else {
+		readUntil("Command blocked by policy.")
+		decideCommand("echo denied\r", "submit", "echo denied", false)
+	}
 	output := readUntil("Command blocked by policy.")
-	decideCommand("echo allowed", true)
-	output += readUntil("\nallowed\n")
+	decideCommand("echo allowed\r", "submit", "echo allowed", true)
+	output += readUntil(allowedOutput)
 	if strings.Contains(output, "\ndenied\n") {
 		t.Fatalf("denied command ran: %q", output)
 	}

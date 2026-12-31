@@ -112,10 +112,14 @@ func WithRecording(w io.Writer) Option {
 }
 
 // WithCommandAuditor checks echo-verified commands before completion and
-// submission. A nil auditor leaves ordinary input unfiltered.
+// submission. Use IsCommandCompletion in check to distinguish the two.
+// A nil auditor leaves ordinary input unfiltered.
 func WithCommandAuditor(check CommandAuditor) Option {
 	return func(cfg *sessionConfig) { cfg.commandAudit = check }
 }
+
+// IsCommandCompletion reports whether a CommandAuditor call is for Tab completion.
+func IsCommandCompletion(ctx context.Context) bool { return command.IsCompletion(ctx) }
 
 // WithFileAuditor authorizes each ZMODEM file offer before forwarding it and
 // reports later outcomes. Denial or an authorization error closes the pane.

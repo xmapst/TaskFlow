@@ -34,6 +34,7 @@ type auditRequest struct {
 	ReplayID   string     `json:"replay_id,omitempty"`
 	OccurredAt time.Time  `json:"occurred_at"`
 	EventType  string     `json:"event_type"`
+	Action     string     `json:"action,omitempty"`
 	Command    string     `json:"command,omitempty"`
 	File       *fileOffer `json:"file,omitempty"`
 }
@@ -201,9 +202,14 @@ func (s *session) checkAudit(ctx context.Context, event auditRequest) (bool, err
 }
 
 func (s *session) auditCommand(ctx context.Context, command string) (bool, error) {
-	allow, err := s.checkAudit(ctx, auditRequest{EventType: "command", OccurredAt: time.Now().UTC(), Command: command})
+	action := "submit"
+	if xterm.IsCommandCompletion(ctx) {
+		action = "complete"
+	}
+	allow, err := s.checkAudit(ctx, auditRequest{EventType: "command", Action: action, OccurredAt: time.Now().UTC(), Command: command})
 	allow = allow && s.policy.allows(command)
-	slog.InfoContext(ctx, "auditor command", slog.String("session_id", s.id), slog.String("input", command), slog.Bool("allow", allow))
+	slog.InfoContext(ctx, "auditor command", slog.String("session_id", s.id), slog.String("action", action),
+		slog.String("input", command), slog.Bool("allow", allow))
 	// The command control treats an auditor error as permission to proceed.
 	// Convert a failed decision into an explicit denial.
 	return allow && err == nil, nil

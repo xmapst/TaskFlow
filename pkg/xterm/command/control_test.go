@@ -3,9 +3,12 @@ package command
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestCommandCompletionRequiresAudit(t *testing.T) {
@@ -20,7 +23,10 @@ func TestCommandCompletionRequiresAudit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var checked []string
-			control := New(80, func(_ context.Context, command string) (bool, error) {
+			control := New(80, func(ctx context.Context, command string) (bool, error) {
+				if IsCompletion(ctx) != (len(checked) == 0) {
+					t.Fatalf("unexpected completion flag for %q: %v", command, IsCompletion(ctx))
+				}
 				checked = append(checked, command)
 				return tc.allow, tc.err
 			}, nil, nil)
@@ -58,12 +64,94 @@ func TestCommandCompletionRequiresAudit(t *testing.T) {
 				if len(notices) != 0 {
 					t.Fatalf("unexpected notices %q", notices)
 				}
+			} else if runtime.GOOS == "windows" {
+				wantSent = []string{"echo ex"}
+				if !slices.Equal(notices, []string{"\a"}) {
+					t.Fatalf("denied Tab moved the cursor: %q", notices)
+				}
 			} else if len(notices) != 1 || !strings.Contains(notices[0], "$ echo ex\r\n"+commandDenied+"\r\n$ ") {
 				t.Fatalf("denial did not preserve the entered command and prompt: %q", notices)
 			}
 			if !slices.Equal(sent, wantSent) || !slices.Equal(checked, wantChecked) {
 				t.Fatalf("sent %q, checked %q, want %q and %q", sent, checked, wantSent, wantChecked)
 			}
+		})
+	}
+}
+
+func TestCompletionQueryPreservesCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		frames      []string
+		command     string
+		splitRedraw bool
+		deny        bool
+	}{
+		{name: "decline", frames: []string{"n", "\r"}, command: "l"},
+		{name: "decline and submit together", frames: []string{"n\r"}, command: "l"},
+		{name: "enter during redraw", frames: []string{"n\r"}, command: "l", splitRedraw: true},
+		{name: "keep typing", frames: []string{"n", "s\r"}, command: "ls"},
+		{name: "quit pager", frames: []string{"y", "q\r"}, command: "l"},
+		{name: "submission denied", frames: []string{"n\r"}, command: "l", deny: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var checked []string
+				control := New(80, func(ctx context.Context, command string) (bool, error) {
+					checked = append(checked, command)
+					return IsCompletion(ctx) || !tc.deny, nil
+				}, nil, nil)
+				control.ObserveOutput([]byte("$ "))
+				var sent, notices strings.Builder
+				send := func(data []byte) error {
+					sent.Write(data)
+					switch string(data) {
+					case "l", "s":
+						control.ObserveOutput(data)
+					case "\t":
+						if len(checked) == 1 {
+							control.ObserveOutput([]byte("\a"))
+						} else {
+							control.ObserveOutput([]byte("\r\nDisplay all 225 possibilities? (y or n)"))
+						}
+					case "n":
+						if tc.splitRedraw {
+							control.ObserveOutput([]byte("\r"))
+							time.AfterFunc(10*time.Millisecond, func() { control.ObserveOutput([]byte("\n$ l")) })
+						} else {
+							control.ObserveOutput([]byte("\r\n$ l"))
+						}
+					case "y":
+						control.ObserveOutput([]byte("\r\nld  less  ls\r\n--More--"))
+					case "q":
+						control.ObserveOutput([]byte("\r\x1b[K\r$ l"))
+					case "\x03":
+						control.ObserveOutput([]byte("^C\r\n$ "))
+					}
+					return nil
+				}
+				notice := func(data []byte) error {
+					notices.Write(data)
+					return nil
+				}
+				for _, frame := range append([]string{"l", "\t", "\t"}, tc.frames...) {
+					if err := control.Write(t.Context(), []byte(frame), send, notice); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wantSent := "l\t\t" + strings.Join(tc.frames, "")
+				if tc.deny {
+					wantSent = strings.TrimSuffix(wantSent, "\r") + "\x03"
+					if !strings.Contains(notices.String(), commandDenied) {
+						t.Fatalf("missing denial, got %q", notices.String())
+					}
+				} else if notices.Len() != 0 {
+					t.Fatalf("unexpected notice %q", notices.String())
+				}
+				if sent.String() != wantSent || !slices.Equal(checked, []string{"l", "l", tc.command}) {
+					t.Fatalf("sent %q, checked %q, want %q and final audit of %q", sent.String(), checked, wantSent, tc.command)
+				}
+			})
 		})
 	}
 }

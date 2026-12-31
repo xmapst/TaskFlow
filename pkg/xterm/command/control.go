@@ -15,7 +15,7 @@ const maxCommandLine = 4095 // Leave room for Enter in a Linux canonical PTY lin
 
 func (f *Control) cancelCommandByte() byte {
 	if runtime.GOOS == "windows" {
-		return 3 // Ctrl+C cancels the PowerShell line.
+		return 3 // Ctrl+C cancels the line in cmd.exe and PowerShell.
 	}
 	return 21 // Ctrl+U clears the line without interrupting the foreground process.
 }
@@ -23,13 +23,22 @@ func (f *Control) cancelCommandByte() byte {
 const (
 	commandDenied = "Command blocked by policy."
 	unknownInput  = "Cannot verify the command from terminal echo; clear the line and try again."
-	tabEchoWait   = "\a" // Signal an unverified completion or submission without moving the cursor.
+	tabEchoWait   = "\a" // Signal a withheld key without moving the cursor.
 )
 
 // Auditor decides whether to submit or complete an echo-verified command.
+// IsCompletion distinguishes a Tab request from a submission.
 // An error blocks completion. For submission, an error allows it only if the
 // session is active and the echo still verifies.
 type Auditor func(ctx context.Context, command string) (allow bool, err error)
+
+type completionKey struct{}
+
+// IsCompletion reports whether the current Auditor call is for Tab completion.
+func IsCompletion(ctx context.Context) bool {
+	complete, _ := ctx.Value(completionKey{}).(bool)
+	return complete
+}
 
 // Interceptor selects a local action for an audited, echo-verified command.
 // The prompt is display text, not an authenticated statement of shell state.
@@ -51,9 +60,9 @@ type Control struct {
 	needPrompt   bool
 	line         []byte // expected text for plain input, to reject incomplete echo
 	edited       bool
-	tabbed       bool // The current line contains a forwarded completion key.
-	tabWaits     int  // Enter keys withheld while completion echo was unverified.
-	beforeTab    echoRow
+	tabbed       bool    // The current line contains a forwarded completion key.
+	tabWaits     int     // Enter keys withheld while completion echo was unverified.
+	tabBaseline  echoRow // Echo before the last Tab or completion answer.
 	unknown      bool
 	lastCR       bool
 	paste        bool
@@ -168,9 +177,10 @@ func displayText(text string) string {
 	}, text)
 }
 
-// tabBell matches a no-op completion on a row that was already verified before Tab.
+// tabBell matches a no-op Tab or a rejected answer that left the
+// completion question on screen.
 func (f *Control) tabBell(r echoRow) bool {
-	before := f.beforeTab
+	before := f.tabBaseline
 	return before.ready && r.ready && r.bells > before.bells && r.revision == before.revision &&
 		r.text == before.text && r.x == before.x && r.y == before.y &&
 		r.breaks == before.breaks && r.layout == before.layout
@@ -190,52 +200,17 @@ func (f *Control) relocatePrompt(r echoRow) echoRow {
 	return p
 }
 
-// completionQuery reports whether bash is asking a readline question
-// ("Display all N possibilities? (y or n)") or paging a completion list
-// ("--More--"). Keys then answer bash instead of editing a command line, so they
-// must be forwarded verbatim. Keys bash rejects only ring the bell, leaving the
-// question on screen. The question must follow an authorized Tab and appear
-// on a row after the anchored prompt.
+// completionQuery matches a readline question or pager on a new row after
+// an authorized Tab. A redrawn command can itself end in the same text.
 func (f *Control) completionQuery(r echoRow) bool {
-	if !f.tabbed || !r.ready {
+	if !f.tabbed || !r.ready || (r.y == f.prompt.y && r.breaks == f.prompt.breaks) ||
+		strings.HasPrefix(r.text, f.prompt.text) {
 		return false
 	}
 	text := strings.TrimRight(r.text, " ")
-	if !strings.HasSuffix(text, "(y or n)") && !strings.HasSuffix(text, "--More--") {
-		return false
-	}
-	return !f.anchored || r.y != f.prompt.y || r.breaks != f.prompt.breaks
-}
-
-// answerQuery forwards the answer to a completion question. A (y or n) question
-// consumes one key; a pager consumes the whole frame. Afterwards the shell
-// redraws its prompt (or the pager continues), so wait for that like after Enter.
-func (f *Control) answerQuery(ctx context.Context, row echoRow, data []byte, send, notice func([]byte) error) error {
-	n := len(data)
-	if !strings.HasSuffix(strings.TrimRight(row.text, " "), "--More--") {
-		n = 1
-	}
-	current, _ := f.echo.read()
-	if err := send(data[:n]); err != nil {
-		return err
-	}
-	prior := f.prompt
-	if !f.anchored {
-		prior = f.priorPrompt
-	}
-	f.resetLine()
-	f.tabbed = true // Any next page still belongs to the authorized completion.
-	f.lastCR = false
-	f.canInteract = false
-	f.priorPrompt, f.promptAfter, f.needPrompt = prior, current.revision, true
-	if n == len(data) {
-		return nil
-	}
-	f.echo.wait(ctx, func(r echoRow) bool { return f.completionQuery(r) || f.promptReady(r) })
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return f.Write(ctx, data[n:], send, notice)
+	// A split CRLF leaves the old question visible with the cursor at column zero.
+	return (strings.HasSuffix(text, "(y or n)") || strings.HasSuffix(text, "--More--")) &&
+		r.x == runewidth.StringWidth(r.text)
 }
 
 // Write forwards keys, withholding command submission until echo and policy permit it.
@@ -256,9 +231,6 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 				return nil
 			}
 		}
-	}
-	if row, _ := f.echo.read(); f.completionQuery(row) && data[0] != 3 {
-		return f.answerQuery(ctx, row, data, send, notice)
 	}
 	modeWaited := false
 	if f.canInteract {
@@ -307,7 +279,7 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 		}
 		row, _ := f.echo.read()
 		f.prompt = f.relocatePrompt(row)
-		f.beforeTab = echoRow{}
+		f.tabBaseline = echoRow{}
 		f.lastWrite = row.revision
 		err := send(pending)
 		pending = pending[:0]
@@ -319,6 +291,19 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 			continue
 		}
 		f.lastCR = false
+		if f.tabBaseline.ready && len(pending) == 0 && b != 3 {
+			row, _ := f.echo.read()
+			if f.completionQuery(row) && (row.revision > f.lastWrite || f.tabBell(row)) {
+				// Readline consumes one answer and redraws the same command or
+				// another page. Keep the anchor and require a fresh response
+				// before treating another key as an answer, even within a frame.
+				f.tabBaseline, f.lastWrite, f.tabWaits = row, row.revision, 0
+				if err := send([]byte{b}); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		switch b {
 		case '\r', '\n':
 			f.lastCR = b == '\r'
@@ -365,7 +350,7 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 					f.prompt = f.relocatePrompt(row)
 					raw, _ := row.commandAfter(f.prompt)
 					if command := strings.TrimSpace(raw); command != "" {
-						allow, err := f.auditor(ctx, command)
+						allow, err := f.auditor(context.WithValue(ctx, completionKey{}, false), command)
 						if ctxErr := ctx.Err(); ctxErr != nil {
 							return ctxErr
 						}
@@ -456,18 +441,23 @@ func (f *Control) Write(ctx context.Context, data []byte, send func([]byte) erro
 				}
 				// Readline completion can display file names or invoke shell
 				// completion code before the command is submitted.
-				allow, err := f.auditor(ctx, cmd)
+				allow, err := f.auditor(context.WithValue(ctx, completionKey{}, true), cmd)
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return ctxErr
 				}
 				if err != nil || !allow {
+					if runtime.GOOS == "windows" {
+						// Ctrl+C starts a new prompt in ConPTY. Withhold Tab and the
+						// rest of this frame, keeping the line for editing and audit.
+						return notice([]byte(tabEchoWait))
+					}
 					return f.reject(ctx, commandDenied, send, notice)
 				}
 				latest, _ := f.echo.read()
 				if text, ok := latest.commandAfter(f.prompt); !ok || text != raw {
 					return notice([]byte(tabEchoWait))
 				}
-				f.beforeTab, f.lastWrite = latest, latest.revision
+				f.tabBaseline, f.lastWrite = latest, latest.revision
 				if err := send([]byte{b}); err != nil {
 					return err
 				}
@@ -520,7 +510,7 @@ func (f *Control) resetLine() {
 	f.line = f.line[:0]
 	f.edited, f.tabbed, f.anchored = false, false, false
 	f.tabWaits = 0
-	f.beforeTab = echoRow{}
+	f.tabBaseline = echoRow{}
 	f.unknown = false
 	f.paste = false
 	f.escLen = 0
